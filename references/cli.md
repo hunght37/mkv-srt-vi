@@ -45,6 +45,7 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 - Chế độ lưới (`--grid 4x4`): lưu `grid_XXXX_YYYY.jpg` (tự xóa tile lẻ nếu ghép toàn bộ thành công và không đặt `--keep-frames`).
 - Chế độ ảnh lẻ (không có `--grid`): lưu `frame_XXXX.jpg`.
 - Mã thoát: `0` khi tạo được ít nhất 1 ảnh (hoặc 1 lưới); `1` khi thiếu `ffmpeg`, thiếu file đầu vào, không còn block sau lọc, hoặc toàn bộ frame/lưới lỗi.
+- Khi chạy phóng cận theo khoảng (`--start-block` hoặc `--end-block`), script **tự giữ nguyên** ảnh `grid_*.jpg` / `frame_*.jpg` cũ trong thư mục đầu ra (chỉ ghi đè đúng tên file trùng nếu có).
 - Nếu không tìm thấy font hệ thống cho nhãn `drawtext`, script in cảnh báo và vẫn tạo ảnh lưới không có nhãn.
 
 ### Ví dụ
@@ -86,6 +87,14 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" inspect "<srt>" [--max-li
 
 Báo cáo: BOM/LF đơn, block nhạc thuần (`♪`), nhạc trộn thoại, credit phụ đề, dòng `> max-line`, câu ngắn `<= max-line` bị ngắt dòng, cặp nghi ngờ ghép câu (cùng người nói, khoảng nghỉ `<= max-gap` ms, tổng thời lượng `<= max-dur` ms), và cặp nghi ngờ lệch ranh giới câu.
 
+### `batch-dump` — Xuất batch gọn `≤ 100` block kèm cờ nghi ngờ
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue]
+```
+
+Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, xuất từng dòng dạng `0012 [00:01:02,100-->00:01:04,200 gap=170ms] ... | FLAGS: unfinished,merge_next`. Dùng `--out-dir` để ghi `batch_01.txt`, `batch_02.txt`... hoặc `--batch-num K` để in thẳng 1 batch ra stdout.
+
 ### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu
 
 ```bash
@@ -100,16 +109,28 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "video.mkv" 00:4
 
 In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo mốc thời gian tuyệt đối trong video.
 
-### `build` — Lắp bản dịch JSON đúng timestamp gốc
+### `build` — Lắp bản dịch JSON đúng timestamp gốc (hỗ trợ `merge` / `split` / `rebalance`)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10]
 ```
 
-- Định dạng `<translations.json>`: object JSON ánh xạ số block gốc → chuỗi bản dịch (ví dụ `{"1": "Xin chào.", "2": null}` — giá trị `null` hoặc chuỗi rỗng sẽ bị bỏ qua).
+- **Định dạng 1 (phẳng, tương thích ngược):** `{"1": "Xin chào.", "2": null}`.
+- **Định dạng 2 (có cấu trúc, làm trực tiếp ghép/tách/tái cân bằng):**
+
+```json
+{
+  "translations": {"1": "Xin chào."},
+  "merge": [{"blocks": [12, 13], "text": "Câu đã ghép."}],
+  "split": [{"block": 80, "parts": ["Câu 1.", "Câu 2."]}],
+  "rebalance": [{"blocks": [40, 41], "parts": ["Câu 1 trọn vẹn.", "Câu 2."]}]
+}
+```
+
+  Có thể thêm `"times": [["00:05:10,000", "00:05:12,600"], ...]` hoặc `"gap_ms": 100` trong từng mục `split`/`rebalance`. Khi truyền `--mkv`, script tự dò `silencedetect` để bám đúng khoảng lặng âm thanh thật; nếu không truyền `--mkv` thì chia theo tỷ lệ độ dài ký tự chừa `--gap-ms`.
 - `--auto-clean`: kiểm tra credit phụ đề và nhạc thuần trên **block tiếng Anh gốc trước khi tra JSON** (nên vẫn lọc sạch dù bản dịch đã dịch dòng credit sang tiếng Việt hoặc bỏ sót key), sau đó chạy lại `clean_blocks` trên đầu ra tiếng Việt để loại bỏ cả dòng nhạc/credit còn sót và bóc tiền tố `- ` thừa.
-- `--auto-wrap`: gộp câu ngắn `<= max-line` ký tự về 1 dòng và cân lại các dòng dài tối đa 2 dòng (bỏ qua thẻ `<i>`/`</i>` khi tính độ dài hiển thị, giữ nguyên block nhiều người nói).
-- Ghi UTF-8 (không BOM, CRLF) và đánh lại số thứ tự `1..N`. Trả mã `1` nếu thiếu key dịch cho bất kỳ block thoại nào.
+- `--auto-wrap`: gộp câu ngắn `<= max-line` ký tự về 1 dòng và cân lại các dòng dài tối đa 2 dòng (bỏ qua thẻ `<i>`/`</i>` khi tính độ dài hiển thị, giữ nguyên block nhiều người nói). Dùng kèm `--spec` hoặc `--terms` để tránh ngắt giữa các cụm từ/tên riêng của phim.
+- Ghi UTF-8 (không BOM, CRLF) và đánh lại số thứ tự `1..N`. Trả mã `1` nếu thiếu key dịch hoặc dùng trùng block giữa các thao tác.
 
 ### `clean` — Lọc nhạc/credit và đánh số `1..N`
 
@@ -122,10 +143,10 @@ Mặc định (nếu không truyền `--in-place` hay `--out`) lưu ra `<stem>.c
 ### `wrap` — Chuẩn hóa độ dài dòng
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 42] (--in-place | --out "<out.srt>")
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 42] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] (--in-place | --out "<out.srt>")
 ```
 
-Mặc định lưu ra `<stem>.wrap.srt`. Không phá dòng của block nhiều người nói (`>= 2` dòng bắt đầu bằng `- `) và không động vào thẻ `<i>` nội dòng phức tạp.
+Mặc định lưu ra `<stem>.wrap.srt`. Không chứa cụm từ cứng theo phim; truyền `--spec` (tự đọc mục `Thuật ngữ / Tên riêng` hoặc khối ```` ```protected-terms ````) hoặc `--terms` (file text/JSON) để bảo vệ cụm từ riêng. Không phá dòng của block nhiều người nói (`>= 2` dòng bắt đầu bằng `- `) và không động vào thẻ `<i>` nội dòng phức tạp.
 
 ### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
 

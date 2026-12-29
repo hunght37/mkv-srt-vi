@@ -419,7 +419,11 @@ def main() -> int:
         else (Path.cwd() / "temp_frames").resolve()
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    clean_stale_outputs(output_dir)
+    is_partial = args.start_block is not None or args.end_block is not None
+    if is_partial:
+        print("Chế độ trích xuất theo khoảng block: giữ nguyên ảnh cũ trong thư mục đầu ra.")
+    else:
+        clean_stale_outputs(output_dir)
 
     grid: tuple[int, int] | None = args.grid
     width = args.width if args.width is not None else (320 if grid else 640)
@@ -494,6 +498,7 @@ def main() -> int:
         per_sheet = cols * rows
         sheets_ok = 0
         sheets_fail = 0
+        created_sheets: list[Path] = []
         for start in range(0, len(succeeded_items), per_sheet):
             group = succeeded_items[start : start + per_sheet]
             first_idx = group[0][0].index
@@ -510,6 +515,7 @@ def main() -> int:
             )
             if ok:
                 sheets_ok += 1
+                created_sheets.append(sheet_path)
                 ids = ", ".join(f"{b.index:04d}" for b, _ in group)
                 print(f"[Grid {sheets_ok}] {sheet_name} ({len(group)} ảnh) :: {ids}")
             else:
@@ -522,7 +528,7 @@ def main() -> int:
                     frame_path.unlink()
 
         elapsed = time.perf_counter() - t0
-        total_bytes = sum(f.stat().st_size for f in output_dir.glob("grid_*.jpg"))
+        total_bytes = sum(f.stat().st_size for f in created_sheets if f.is_file())
         print(
             f"Hoàn tất: {len(succeeded_items)} frame -> {sheets_ok} ảnh lưới "
             f"({total_bytes // 1024} KB), {failed} frame lỗi, {sheets_fail} lưới lỗi "

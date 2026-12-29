@@ -47,7 +47,7 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<đường_d
 python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3 --grid 4x4 --out-dir "./temp_frames"
 ```
 
-- Cảnh cắt nhanh hoặc nhiều nhân vật mới: giảm `step` xuống `1`–`2` kèm `--start-block` / `--end-block` để khỏi chạy lại cả tập. Luôn đặt đường dẫn trong dấu ngoặc kép. Chi tiết mọi cờ lệnh (`--workers`, `--width`, `--quality`, `--keep-frames`, `--no-label`, `--keep-non-dialogue`...) xem [references/cli.md](./references/cli.md).
+- Cảnh cắt nhanh hoặc nhiều nhân vật mới: giảm `step` xuống `1`–`2` kèm `--start-block` / `--end-block` (script tự giữ nguyên ảnh lưới cũ trong cùng `--out-dir`). Luôn đặt đường dẫn trong dấu ngoặc kép. Chi tiết mọi cờ lệnh xem [references/cli.md](./references/cli.md).
 
 ### Bước 4: Xem ảnh ngữ cảnh theo số thứ tự block
 
@@ -101,10 +101,11 @@ Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [referenc
 | --- | --- |
 | `extract-srt` | Tách track tiếng Anh thường từ `.mkv` (`--list` để xem track; từ chối SDH/forced) |
 | `inspect` | Quét nhạc/credit, cặp câu cắt vụn, lệch ranh giới câu và dòng `> 42` ký tự |
+| `batch-dump` | Xuất phụ đề gọn theo batch `≤ 100` block kèm cờ `merge_next` / `dangling_next` |
 | `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` khi tách/dời ranh giới câu |
-| `build` | Ghép JSON bản dịch đúng timestamp gốc (`--auto-clean --auto-wrap`) |
+| `build` | Ghép JSON bản dịch đúng timestamp gốc (hỗ trợ `merge`/`split`/`rebalance`, `--mkv`, `--spec`) |
 | `clean` | Lọc nhạc/credit, tách dòng nhạc trộn và đánh số `1..N` |
-| `wrap` | Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài |
+| `wrap` | Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài (hỗ trợ `--spec`/`--terms`) |
 | `audit` | Kiểm tra bắt buộc cuối cùng (chạy kèm `--orig "<eng_srt>"`) |
 
 1. Lưu `<tên_gốc>.vi.srt` (UTF-8, CRLF, không BOM) **cùng thư mục với file `.srt` gốc**.

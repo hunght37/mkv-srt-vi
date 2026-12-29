@@ -490,6 +490,250 @@ class ExtractFramesTests(unittest.TestCase):
             self.assertGreater(grids[0].stat().st_size, 0)
             self.assertEqual(tiles, [], "Phải tự xóa tile lẻ sau khi ghép lưới")
 
+    @unittest.skipUnless(HAS_FFMPEG, "Cần ffmpeg để test giữ ảnh cũ khi zoom --start-block/--end-block")
+    def test_partial_zoom_preserves_existing_grids(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub = d / "ep.srt"
+            sub.write_text(
+                "1\r\n00:00:00,200 --> 00:00:00,600\r\nLine 1.\r\n\r\n"
+                "2\r\n00:00:00,800 --> 00:00:01,200\r\nLine 2.\r\n\r\n"
+                "3\r\n00:00:01,600 --> 00:00:02,000\r\nLine 3.\r\n\r\n"
+                "4\r\n00:00:02,400 --> 00:00:02,800\r\nLine 4.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            mkv = d / "ep.mkv"
+            make_synthetic_mkv_with_subs(mkv, [(sub, "eng", "English", 1, 0)])
+            out_dir = d / "frames"
+
+            res_full = run_cli(
+                EXTRACT_FRAMES_PATH, str(mkv), str(sub), "1",
+                "--grid", "2x2", "--out-dir", str(out_dir),
+            )
+            self.assertEqual(res_full.returncode, 0, res_full.stdout + res_full.stderr)
+            self.assertTrue((out_dir / "grid_0001_0004.jpg").is_file())
+
+            res_zoom = run_cli(
+                EXTRACT_FRAMES_PATH, str(mkv), str(sub), "1",
+                "--start-block", "2", "--end-block", "3",
+                "--out-dir", str(out_dir),
+            )
+            self.assertEqual(res_zoom.returncode, 0, res_zoom.stdout + res_zoom.stderr)
+            self.assertTrue((out_dir / "grid_0001_0004.jpg").is_file(), "Không được xóa lưới cũ khi chạy zoom")
+            self.assertTrue((out_dir / "frame_0002.jpg").is_file())
+            self.assertTrue((out_dir / "frame_0003.jpg").is_file())
+
+
+class BuildOpsAndBatchDumpTests(unittest.TestCase):
+    def test_structured_build_merge_split_rebalance(self):
+        eng_srt = (
+            "1\r\n00:00:01,000 --> 00:00:02,200\r\nI was going to sign\r\n\r\n"
+            "2\r\n00:00:02,350 --> 00:00:03,800\r\nthe contract Monday.\r\n\r\n"
+            "3\r\n00:00:04,500 --> 00:00:08,500\r\nThey are hunting me down right now. I need a lawyer.\r\n\r\n"
+            "4\r\n00:00:09,000 --> 00:00:10,500\r\nCan you grab that...\r\n\r\n"
+            "5\r\n00:00:10,700 --> 00:00:14,500\r\nbriefcase for me? We are late.\r\n\r\n"
+            "6\r\n00:00:15,000 --> 00:00:16,500\r\nCaptioning sponsored by CBS\r\n"
+        )
+        payload = {
+            "translations": {
+                "6": "Phụ đề do CBS tài trợ",
+            },
+            "merge": [
+                {"blocks": [1, 2], "text": "Tôi định ký hợp đồng vào thứ Hai."},
+            ],
+            "split": [
+                {
+                    "block": 3,
+                    "parts": [
+                        "Họ đang truy lùng tôi ngay lúc này.",
+                        "Tôi cần luật sư.",
+                    ],
+                }
+            ],
+            "rebalance": [
+                {
+                    "blocks": [4, 5],
+                    "parts": [
+                        "Có thể lấy giúp tôi cái cặp kia không?",
+                        "Chúng ta trễ mất rồi.",
+                    ],
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            tr = d / "ops.json"
+            out = d / "ep.vi.srt"
+            eng.write_text(eng_srt, encoding="utf-8", newline="")
+            tr.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+            res = run_cli(
+                SRT_TOOL_PATH, "build", str(eng), str(tr), str(out),
+                "--auto-clean", "--auto-wrap", "--gap-ms", "100",
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("1 ghép, 1 tách, 1 tái cân bằng", res.stdout)
+
+            blocks, _, _ = srt_tool.read_srt(out)
+            self.assertEqual([b.index for b in blocks], [1, 2, 3, 4, 5])
+            # Merge preserves start of 1 and end of 2
+            self.assertEqual((blocks[0].start_ms, blocks[0].end_ms), (1000, 3800))
+            self.assertEqual(blocks[0].text, "Tôi định ký hợp đồng vào thứ Hai.")
+            # Split covers [4500, 8500] with 100ms gap
+            self.assertEqual(blocks[1].start_ms, 4500)
+            self.assertEqual(blocks[2].end_ms, 8500)
+            self.assertEqual(blocks[2].start_ms - blocks[1].end_ms, 100)
+            # Rebalance covers [9000, 14500] with 100ms gap
+            self.assertEqual(blocks[3].start_ms, 9000)
+            self.assertEqual(blocks[4].end_ms, 14500)
+            self.assertEqual(blocks[4].start_ms - blocks[3].end_ms, 100)
+
+            audit = run_cli(SRT_TOOL_PATH, "audit", str(out), "--orig", str(eng))
+            self.assertEqual(audit.returncode, 0, audit.stdout + audit.stderr)
+
+    def test_structured_build_rejects_duplicate_block_or_bad_times(self):
+        eng_srt = (
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nPart one\r\n\r\n"
+            "2\r\n00:00:02,100 --> 00:00:03,000\r\npart two.\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            out = d / "ep.vi.srt"
+            eng.write_text(eng_srt, encoding="utf-8", newline="")
+
+            dup_json = d / "dup.json"
+            dup_json.write_text(
+                json.dumps({
+                    "merge": [{"blocks": [1, 2], "text": "Gộp."}],
+                    "split": [{"block": 2, "parts": ["A.", "B."]}],
+                }),
+                encoding="utf-8",
+            )
+            r1 = run_cli(SRT_TOOL_PATH, "build", str(eng), str(dup_json), str(out))
+            self.assertEqual(r1.returncode, 1)
+            self.assertFalse(out.exists())
+
+            bad_t = d / "bad_times.json"
+            bad_t.write_text(
+                json.dumps({
+                    "translations": {"2": "Hai."},
+                    "split": [{
+                        "block": 1,
+                        "parts": ["A.", "B."],
+                        "times": [["00:00:01,000", "00:00:01,700"], ["00:00:01,500", "00:00:02,000"]],
+                    }],
+                }),
+                encoding="utf-8",
+            )
+            r2 = run_cli(SRT_TOOL_PATH, "build", str(eng), str(bad_t), str(out))
+            self.assertEqual(r2.returncode, 1)
+            self.assertFalse(out.exists())
+
+    def test_split_window_times_snaps_to_silence(self):
+        windows = srt_tool.split_window_times(
+            1000, 5000, ["Hello my friend.", "Wait."],
+            gap_ms=100,
+            silences=[(3700, 3900, 0.2)],
+        )
+        # Target by char ratio is ~4048; silence midpoint is 3800 (within radius)
+        self.assertEqual(windows, [(1000, 3750), (3850, 5000)])
+
+    def test_batch_dump_skips_music_and_emits_flags(self):
+        eng_srt = (
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>♪ Song ♪</i>\r\n\r\n"
+            "2\r\n00:00:03,000 --> 00:00:04,000\r\nI think we should\r\n\r\n"
+            "3\r\n00:00:04,200 --> 00:00:05,500\r\nleave right now.\r\n\r\n"
+            "4\r\n00:00:06,000 --> 00:00:07,000\r\nOkay.\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            bdir = d / "batches"
+            eng.write_text(eng_srt, encoding="utf-8", newline="")
+
+            res = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "2", "--out-dir", str(bdir),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertTrue((bdir / "batch_01.txt").is_file())
+            self.assertTrue((bdir / "batch_02.txt").is_file())
+            b1 = (bdir / "batch_01.txt").read_text(encoding="utf-8")
+            self.assertNotIn("Song", b1)
+            self.assertIn("unfinished,merge_next", b1)
+
+            res_single = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "2", "--batch-num", "2",
+            )
+            self.assertEqual(res_single.returncode, 0, res_single.stderr)
+            self.assertIn("0004", res_single.stdout)
+            self.assertNotIn("0002", res_single.stdout)
+
+
+class ProtectedTermsAndAbbrevTests(unittest.TestCase):
+    def test_no_show_specific_defaults_and_loaders(self):
+        self.assertEqual(srt_tool.PROTECTED_PHRASES, ())
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "Demo.spec.md"
+            spec.write_text(
+                "# Đặc tả\n\n## Thuật ngữ & tên riêng quy ước\n\n"
+                "- **Giữ nguyên:** `Pyramid Security`, `St. Simon`, `SCIF`.\n"
+                "- `Deputy Chief` → `Phó trưởng trạm` / `sếp`\n",
+                encoding="utf-8",
+            )
+            loaded = srt_tool.load_protected_phrases(spec_path=spec)
+            self.assertIn("Pyramid Security", loaded)
+            self.assertIn("St. Simon", loaded)
+            self.assertIn("Phó trưởng trạm", loaded)
+            self.assertNotIn("SCIF", loaded)
+
+            fenced = d / "Fenced.spec.md"
+            fenced.write_text(
+                "```protected-terms\n# comment\nProject Bingham\nRed Lodge\n```\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                srt_tool.load_protected_phrases(spec_path=fenced),
+                ("Project Bingham", "Red Lodge"),
+            )
+
+            terms = d / "terms.json"
+            terms.write_text(json.dumps(["Northlake Defense", "SingleWord"]), encoding="utf-8")
+            self.assertEqual(
+                srt_tool.load_protected_phrases(terms_path=terms),
+                ("Northlake Defense",),
+            )
+
+    def test_has_sentence_boundary_ignores_abbreviations(self):
+        for false_pos in (
+            "gặp nhau ở St. Simon lúc tối.",
+            "gọi cho Dr. Lee ngay.",
+            "hồ sơ của Mr. Price đây.",
+            "đặc vụ U.S. CIA đang tới.",
+            "bạn tôi là A. J. Cutter.",
+        ):
+            with self.subTest(text=false_pos):
+                self.assertFalse(srt_tool.has_sentence_boundary(false_pos))
+
+        for real_boundary in (
+            "túi hồ sơ kia không? Trễ họp mất rồi.",
+            "đi ngay thôi. Tôi đợi ngoài xe.",
+            "thật sao! Đừng nói vậy chứ.",
+        ):
+            with self.subTest(text=real_boundary):
+                self.assertTrue(srt_tool.has_sentence_boundary(real_boundary))
+
+        blocks = [
+            srt_tool.SrtBlock(1, 0, 1000, "Chúng ta gặp nhau ở"),
+            srt_tool.SrtBlock(2, 1100, 3000, "nhà thờ St. Simon nhé."),
+        ]
+        self.assertEqual(srt_tool.find_dangling_pairs(blocks), [])
+
 
 if __name__ == "__main__":
     unittest.main()
