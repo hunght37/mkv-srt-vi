@@ -5,7 +5,7 @@ Skill dịch phụ đề `.srt` tiếng Anh sang tiếng Việt tự nhiên kế
 ## Tính năng chính
 
 - **Tự tách phụ đề mux sẵn (`extract-srt`)**: Chỉ chọn track tiếng Anh thường dạng text (`eng`, non-SDH), **tuyệt đối không lấy bản `SDH` / `HI` / `CC` / `forced`**.
-- **Trích xuất ảnh ngữ cảnh (`extract_frames.py`)**: Dùng `ffmpeg` chụp ảnh JPEG nhẹ theo bước nhảy block thoại (`step`, mặc định `3`) để xác định người nói, giới tính, tuổi tác, vai vế, biểu cảm và bối cảnh.
+- **Trích xuất ảnh ngữ cảnh (`extract_frames.py`)**: Chạy `ffmpeg` song song (`--workers`), tự bỏ qua block nhạc/credit, hỗ trợ `--out-dir`, `--start-block/--end-block` và **ghép ảnh lưới contact sheet (`--grid 4x4`)** có gắn nhãn `#block` + timestamp để giảm mạnh số lượt đọc ảnh và token.
 - **Đặc tả riêng cho từng bộ phim (`specs/<tên_phim>.spec.md`)**: Tách biệt hoàn toàn quy tắc xưng hô, thuật ngữ và lịch sử cập nhật theo từng phim/series.
 - **Chuẩn hóa phụ đề (`srt_tool.py`)**:
   - Tự động loại bỏ lời bài hát/ký hiệu nhạc nền (`♪`) và credit phụ đề (`Captioning sponsored by`, `Captioned by`, `Media Access Group at WGBH`, `Subtitles by`...).
@@ -55,8 +55,11 @@ python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" extract-srt "video.mkv" -
 # 2. Tách track tiếng Anh thường (từ chối SDH/forced)
 python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" extract-srt "video.mkv"
 
-# 3. Trích xuất ảnh ngữ cảnh (mặc định step=3)
-python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "video.mkv" "video.eng.srt" 3
+# 3. Trích xuất ảnh ngữ cảnh dạng lưới 4x4 (song song, tự bỏ nhạc/credit, tiết kiệm token)
+python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "video.mkv" "video.eng.srt" 3 --grid 4x4 --out-dir "./temp_frames"
+
+# 3b. Phóng cận đúng một đoạn cảnh chuyển nhanh (step=1, không cần chạy lại cả tập)
+python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "video.mkv" "video.eng.srt" 1 --start-block 100 --end-block 140 --out-dir "./temp_frames"
 
 # 4. Quét nhạc/credit, cặp câu bị cắt vụn, lệch ranh giới câu và dòng > 42 ký tự
 python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" inspect "video.eng.srt"

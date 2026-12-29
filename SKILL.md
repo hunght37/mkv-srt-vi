@@ -46,29 +46,29 @@ python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" extract-srt "<đường_d
   - **Quy tắc bắt buộc:** **CHỈ lấy track tiếng Anh thường (`eng`, dạng text, không `forced`), TUYỆT ĐỐI KHÔNG lấy bản `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu `.mkv` không có track `eng` thường, script sẽ báo lỗi kèm danh sách track và dừng — không tự fallback sang SDH; hãy báo lại cho người dùng.
   - File `.srt` tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
 
-- Sau đó chạy script [extract_frames.py](./scripts/extract_frames.py) với bước nhảy mặc định `step=3`:
+- Sau đó chạy script [extract_frames.py](./scripts/extract_frames.py) — mặc định dùng chế độ lưới `--grid 4x4` (ghép 16 frame có gắn nhãn `#block` & timestamp vào 1 ảnh để nhanh hơn và tiết kiệm mạnh token; tự bỏ qua block nhạc/credit):
 
 ```powershell
-python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3
+python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3 --grid 4x4 --out-dir "./temp_frames"
 ```
 
-*(Tất cả script Python chỉ đặt trong `.agents\skills\mkv-srt-vi\scripts\` của dự án này, không dùng bản global.)*
+*(Các cờ hữu ích khác: `--workers N` để chỉnh số tiến trình ffmpeg song song, `--width 640` nếu muốn ảnh lẻ không ghép lưới, `--start-block A --end-block B` với `step=1` để phóng cận đúng đoạn chuyển cảnh nhanh, `--keep-frames` để giữ lại frame lẻ, `--keep-non-dialogue` nếu không muốn bỏ qua block nhạc/credit.)*
 
 - Script kiểm tra `ffmpeg` trước khi chạy; nếu máy chưa cài, hiển thị rõ lệnh cài và dừng.
 - Luôn đặt đường dẫn trong dấu ngoặc kép để xử lý an toàn khoảng trắng và ký tự tiếng Việt.
-- Ảnh được lưu vào `./temp_frames/frame_XXXX.jpg` (trong đó `XXXX` là **số thứ tự block** trong file `.srt`).
-- Nếu cảnh chuyển nhanh, thoại cắt liên tục hoặc có nhiều nhân vật mới xuất hiện, chủ động giảm `step` xuống `1` hoặc `2` rồi chạy lại để không bỏ sót ngữ cảnh.
+- Khi dùng `--grid 4x4`, ảnh được lưu dạng `./temp_frames/grid_XXXX_YYYY.jpg` (nhãn `#XXXX HH:MM:SS` gắn trực tiếp lên từng ô); khi không dùng `--grid`, ảnh lưu dạng `./temp_frames/frame_XXXX.jpg`.
+- Nếu cảnh chuyển nhanh, thoại cắt liên tục hoặc có nhiều nhân vật mới xuất hiện, chủ động giảm `step` xuống `1` hoặc `2` (kèm `--start-block` / `--end-block` để khỏi trích xuất lại cả tập).
 
 ### Bước 4: Xem ảnh ngữ cảnh theo số thứ tự block
 
-Mở và quan sát các ảnh trong `temp_frames/frame_XXXX.jpg` tương ứng với các block thoại đang xử lý để xác định:
+Mở và quan sát các ảnh lưới `temp_frames/grid_XXXX_YYYY.jpg` (hoặc `frame_XXXX.jpg` nếu không dùng `--grid`) tương ứng với các block thoại đang xử lý để xác định:
 
 - Ai đang nói và ai đang nghe (tránh nhầm người nói ngoài khung hình).
 - Giới tính, độ tuổi ước lượng, trang phục/nghề nghiệp, vị thế xã hội.
 - Quan hệ/vai vế giữa các nhân vật (cấp trên–cấp dưới, gia đình, bạn bè, người lạ, đối đầu).
 - Thái độ, cảm xúc, biểu cảm khuôn mặt và bối cảnh không gian (trang trọng, đời thường, khẩn cấp, mỉa mai).
 
-Nếu một frame rơi đúng lúc chuyển cảnh hoặc bị mờ/tối, kiểm tra frame lân cận hoặc chạy lại Bước 3 với `step=1`.
+Nếu một ô rơi đúng lúc chuyển cảnh hoặc bị mờ/tối, kiểm tra ô lân cận hoặc chạy lại Bước 3 với `step=1 --start-block <A> --end-block <B>`.
 
 ### Bước 5: Lập / cập nhật file đặc tả riêng và khóa cứng bảng xưng hô
 
@@ -124,7 +124,7 @@ Quy tắc khóa:
 4. **Tên riêng và thuật ngữ:**
    - Giữ nguyên tên riêng, địa danh, mật danh hoặc thuật ngữ đặc thù nếu không có bản dịch tiếng Việt phổ biến.
 5. **Chia batch với file dài (`> 100` block):**
-   - Chia thành từng batch **100 block/lần** (không dịch quá 100 block trong một lượt/batch), kèm đúng các ảnh `temp_frames/frame_XXXX.jpg` thuộc phạm vi block của batch đó.
+   - Chia thành từng batch **100 block/lần** (không dịch quá 100 block trong một lượt/batch), kèm đúng các ảnh lưới `grid_*.jpg` (hoặc `frame_XXXX.jpg`) thuộc phạm vi block của batch đó.
    - Trước mỗi batch mới, luôn mang theo **bảng xưng hô đã khóa** và **tóm tắt ngắn ngữ cảnh batch trước** (ai đang ở đâu, chuyện gì đang diễn ra, trạng thái cảm xúc hiện tại) để đảm bảo mạch thoại liền mạch.
 
 ### Bước 7: Lưu file, kiểm tra đối chiếu và dọn dẹp

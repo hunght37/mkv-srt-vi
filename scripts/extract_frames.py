@@ -1,18 +1,42 @@
 #!/usr/bin/env python3
-"""Trích xuất ảnh JPEG nhẹ từ file .mkv tại mốc thời gian các block phụ đề .srt."""
+"""Trích xuất ảnh JPEG ngữ cảnh từ file .mkv theo mốc thời gian phụ đề .srt.
+
+Hỗ trợ chạy song song (--workers), tự bỏ qua block nhạc/credit không cần thiết,
+lọc theo khoảng block (--start-block / --end-block), chỉ định thư mục đầu ra
+(--out-dir), và ghép ảnh lưới contact sheet (--grid COLSxROWS) có gắn nhãn
+số block + timestamp để giảm mạnh số lượt đọc ảnh và token.
+"""
 
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
 TIMESTAMP_RE = re.compile(
     r"^(\d+:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d+:\d{2}:\d{2}[,.]\d{3})"
+)
+CREDIT_RE = re.compile(
+    r"captioning sponsored by|captioned by|media access group|wgbh\.org|access\.wgbh\.org|subtitles by",
+    re.I,
+)
+GRID_RE = re.compile(r"^(\d+)x(\d+)$", re.I)
+
+FONT_CANDIDATES = (
+    "C:/Windows/Fonts/consola.ttf",
+    "C:/Windows/Fonts/arial.ttf",
+    "C:/Windows/Fonts/segoeui.ttf",
+    "/System/Library/Fonts/Supplemental/Arial.ttf",
+    "/System/Library/Fonts/Menlo.ttc",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 )
 
 
@@ -48,6 +72,24 @@ def check_ffmpeg() -> str:
         file=sys.stderr,
     )
     sys.exit(1)
+
+
+def find_font_file() -> str | None:
+    """Tìm font TTF/TTC sẵn có trên hệ thống để vẽ nhãn lên ảnh lưới."""
+    for candidate in FONT_CANDIDATES:
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def escape_filter_value(value: str) -> str:
+    """Escape ký tự đặc biệt cho cú pháp filtergraph của ffmpeg."""
+    return (
+        value.replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace(",", "\\,")
+    )
 
 
 def read_srt_text(srt_path: Path) -> str:
@@ -104,20 +146,54 @@ def parse_srt(srt_path: Path) -> list[SubtitleBlock]:
     return blocks
 
 
-def clean_stale_frames(output_dir: Path) -> None:
-    """Xóa các ảnh frame_*.jpg cũ trong temp_frames để tránh lẫn với lần chạy trước."""
-    for old_frame in output_dir.glob("frame_*.jpg"):
-        if old_frame.is_file():
-            old_frame.unlink()
+def is_non_dialogue(text: str) -> bool:
+    """Nhận diện block nhạc thuần (♪) hoặc credit phụ đề không cần chụp ảnh."""
+    plain = re.sub(r"</?i>", "", text).strip()
+    if not plain:
+        return True
+    if CREDIT_RE.search(plain):
+        return True
+    non_empty = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    return bool(non_empty) and all("♪" in ln for ln in non_empty)
+
+
+def clean_stale_outputs(output_dir: Path) -> None:
+    """Xóa ảnh frame_*.jpg và grid_*.jpg cũ trong thư mục đầu ra."""
+    for pattern in ("frame_*.jpg", "grid_*.jpg"):
+        for old_file in output_dir.glob(pattern):
+            if old_file.is_file():
+                old_file.unlink()
+
+
+def build_video_filter(
+    width: int,
+    label: str | None,
+    font_file: str | None,
+) -> str:
+    vf = f"scale={width}:-2,setsar=1"
+    if label and font_file:
+        font_size = max(12, min(20, width // 22))
+        esc_font = escape_filter_value(font_file)
+        esc_label = escape_filter_value(label)
+        vf += (
+            f",drawtext=fontfile='{esc_font}':text='{esc_label}'"
+            f":x=6:y=6:fontsize={font_size}:fontcolor=white"
+            f":box=1:boxcolor=black@0.65:boxborderw=3"
+        )
+    return vf
 
 
 def extract_frame(
     ffmpeg_bin: str,
     mkv_path: Path,
-    start_time: str,
+    block: SubtitleBlock,
     output_path: Path,
+    width: int,
+    quality: int,
+    label: str | None,
+    font_file: str | None,
 ) -> tuple[bool, str]:
-    """Chụp 1 frame JPEG nhẹ tại mốc start_time bằng ffmpeg."""
+    """Chụp 1 frame JPEG nhẹ tại mốc block.start_time bằng ffmpeg."""
     cmd = [
         ffmpeg_bin,
         "-nostdin",
@@ -125,16 +201,18 @@ def extract_frame(
         "-loglevel",
         "error",
         "-y",
+        "-threads",
+        "1",
         "-ss",
-        start_time,
+        block.start_time,
         "-i",
         str(mkv_path),
         "-frames:v",
         "1",
         "-vf",
-        "scale=640:-1",
+        build_video_filter(width, label, font_file),
         "-q:v",
-        "5",
+        str(quality),
         str(output_path),
     ]
     result = subprocess.run(
@@ -152,17 +230,70 @@ def extract_frame(
     return True, ""
 
 
+def build_grid_sheet(
+    ffmpeg_bin: str,
+    tile_paths: list[Path],
+    cols: int,
+    rows: int,
+    output_path: Path,
+    quality: int = 4,
+) -> tuple[bool, str]:
+    """Ghép danh sách tile JPEG thành 1 ảnh lưới contact sheet duy nhất bằng ffmpeg."""
+    cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+    for tile in tile_paths:
+        cmd.extend(["-i", str(tile)])
+
+    inputs = "".join(f"[{i}:v]" for i in range(len(tile_paths)))
+    filter_complex = (
+        f"{inputs}concat=n={len(tile_paths)}:v=1:a=0,"
+        f"tile={cols}x{rows}:padding=4:margin=4:color=black"
+    )
+    cmd.extend([
+        "-filter_complex",
+        filter_complex,
+        "-frames:v",
+        "1",
+        "-q:v",
+        str(quality),
+        str(output_path),
+    ])
+    result = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    if result.returncode != 0:
+        return False, result.stderr.strip() or f"ffmpeg thoát với mã {result.returncode}"
+    if not output_path.is_file() or output_path.stat().st_size == 0:
+        return False, "không tạo được ảnh lưới"
+    return True, ""
+
+
 def positive_int(value: str) -> int:
     try:
         parsed = int(value)
     except ValueError as exc:
-        raise argparse.ArgumentTypeError("step phải là số nguyên dương.") from exc
+        raise argparse.ArgumentTypeError("Giá trị phải là số nguyên dương.") from exc
     if parsed < 1:
-        raise argparse.ArgumentTypeError("step phải >= 1.")
+        raise argparse.ArgumentTypeError("Giá trị phải >= 1.")
     return parsed
 
 
+def parse_grid(value: str) -> tuple[int, int]:
+    m = GRID_RE.match(value.strip())
+    if not m:
+        raise argparse.ArgumentTypeError("Định dạng --grid phải là COLSxROWS, ví dụ 4x4 hoặc 3x3.")
+    cols, rows = int(m.group(1)), int(m.group(2))
+    if cols < 1 or rows < 1 or cols * rows > 36:
+        raise argparse.ArgumentTypeError("--grid phải có cols >= 1, rows >= 1 và tối đa 36 ô.")
+    return cols, rows
+
+
 def build_parser() -> argparse.ArgumentParser:
+    default_workers = max(1, min(4, os.cpu_count() or 2))
     parser = argparse.ArgumentParser(
         description=(
             "Trích xuất ảnh ngữ cảnh JPEG từ file video .mkv dựa trên mốc thời gian "
@@ -178,12 +309,71 @@ def build_parser() -> argparse.ArgumentParser:
         type=positive_int,
         help="Bước nhảy block thoại khi chụp ảnh (mặc định: 3)",
     )
+    parser.add_argument(
+        "--out-dir",
+        help="Thư mục lưu ảnh đầu ra (mặc định: ./temp_frames)",
+    )
+    parser.add_argument(
+        "--workers",
+        type=positive_int,
+        default=default_workers,
+        help=f"Số tiến trình ffmpeg chạy song song (mặc định: {default_workers})",
+    )
+    parser.add_argument(
+        "--width",
+        type=positive_int,
+        default=None,
+        help="Chiều rộng mỗi ảnh/ô tính bằng px (mặc định: 640, hoặc 320 khi dùng --grid)",
+    )
+    parser.add_argument(
+        "--quality",
+        type=int,
+        choices=range(2, 32),
+        metavar="2-31",
+        default=5,
+        help="Chất lượng JPEG (-q:v, nhỏ hơn là nét hơn; mặc định: 5)",
+    )
+    parser.add_argument(
+        "--grid",
+        type=parse_grid,
+        default=None,
+        metavar="COLSxROWS",
+        help="Ghép ảnh thành lưới contact sheet (VD: 4x4) có nhãn #block & timestamp để tiết kiệm token",
+    )
+    parser.add_argument(
+        "--no-label",
+        action="store_true",
+        help="Không vẽ nhãn #block và timestamp lên ô ảnh khi dùng --grid",
+    )
+    parser.add_argument(
+        "--keep-frames",
+        action="store_true",
+        help="Giữ lại các file frame_XXXX.jpg lẻ sau khi đã ghép lưới --grid",
+    )
+    parser.add_argument(
+        "--start-block",
+        type=positive_int,
+        default=None,
+        help="Chỉ trích xuất từ số block này trở đi",
+    )
+    parser.add_argument(
+        "--end-block",
+        type=positive_int,
+        default=None,
+        help="Chỉ trích xuất đến số block này",
+    )
+    parser.add_argument(
+        "--keep-non-dialogue",
+        action="store_true",
+        help="Không tự động bỏ qua block nhạc thuần (♪) và credit phụ đề",
+    )
     return parser
 
 
 def main() -> int:
     configure_utf8_console()
     args = build_parser().parse_args()
+    t0 = time.perf_counter()
 
     ffmpeg_bin = check_ffmpeg()
 
@@ -197,45 +387,155 @@ def main() -> int:
     if not srt_path.is_file():
         print(f"Lỗi: Không tìm thấy file phụ đề: {srt_path}", file=sys.stderr)
         return 1
+    if args.start_block and args.end_block and args.end_block < args.start_block:
+        print("Lỗi: --end-block phải >= --start-block.", file=sys.stderr)
+        return 1
 
-    blocks = parse_srt(srt_path)
-    if not blocks:
+    all_blocks = parse_srt(srt_path)
+    if not all_blocks:
         print(f"Lỗi: Không parse được block phụ đề nào từ: {srt_path}", file=sys.stderr)
         return 1
 
-    selected = blocks[::step]
-    output_dir = (Path.cwd() / "temp_frames").resolve()
+    filtered = all_blocks
+    if args.start_block is not None:
+        filtered = [b for b in filtered if b.index >= args.start_block]
+    if args.end_block is not None:
+        filtered = [b for b in filtered if b.index <= args.end_block]
+
+    skipped_non_dialogue = 0
+    if not args.keep_non_dialogue:
+        before = len(filtered)
+        filtered = [b for b in filtered if not is_non_dialogue(b.text)]
+        skipped_non_dialogue = before - len(filtered)
+
+    selected = filtered[::step]
+    if not selected:
+        print("Lỗi: Không còn block nào sau khi lọc để trích xuất.", file=sys.stderr)
+        return 1
+
+    output_dir = (
+        Path(args.out_dir).expanduser().resolve()
+        if args.out_dir
+        else (Path.cwd() / "temp_frames").resolve()
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
-    clean_stale_frames(output_dir)
+    clean_stale_outputs(output_dir)
+
+    grid: tuple[int, int] | None = args.grid
+    width = args.width if args.width is not None else (320 if grid else 640)
+    font_file = find_font_file() if (grid and not args.no_label) else None
+    if grid and not args.no_label and not font_file:
+        print("Cảnh báo: Không tìm thấy font hệ thống, ảnh lưới sẽ không có nhãn text.", file=sys.stderr)
 
     print(f"Video: {mkv_path}")
     print(f"SRT: {srt_path}")
-    print(f"Tổng số block: {len(blocks)} | step={step} | Số ảnh cần trích xuất: {len(selected)}")
+    extra = f" | bỏ qua nhạc/credit={skipped_non_dialogue}" if skipped_non_dialogue else ""
+    mode_info = f" | grid={grid[0]}x{grid[1]}" if grid else ""
+    print(
+        f"Tổng số block: {len(all_blocks)}{extra} | step={step} | "
+        f"width={width}px | workers={args.workers}{mode_info} | Cần trích xuất: {len(selected)}"
+    )
     print(f"Thư mục đầu ra: {output_dir}")
 
-    succeeded = 0
+    results_by_pos: dict[int, tuple[SubtitleBlock, Path, bool, str]] = {}
+    with ThreadPoolExecutor(max_workers=args.workers) as pool:
+        future_map = {}
+        for pos, block in enumerate(selected):
+            frame_name = f"frame_{block.index:04d}.jpg"
+            frame_path = output_dir / frame_name
+            label = f"#{block.index:04d} {block.start_time[:8]}" if (grid and not args.no_label) else None
+            fut = pool.submit(
+                extract_frame,
+                ffmpeg_bin,
+                mkv_path,
+                block,
+                frame_path,
+                width,
+                args.quality,
+                label,
+                font_file,
+            )
+            future_map[fut] = (pos, block, frame_path)
+
+        for fut in as_completed(future_map):
+            pos, block, frame_path = future_map[fut]
+            ok, err = fut.result()
+            results_by_pos[pos] = (block, frame_path, ok, err)
+
+    succeeded_items: list[tuple[SubtitleBlock, Path]] = []
     failed = 0
-
-    for pos, block in enumerate(selected, start=1):
-        frame_name = f"frame_{block.index:04d}.jpg"
-        frame_path = output_dir / frame_name
-        ok, err = extract_frame(ffmpeg_bin, mkv_path, block.start_time, frame_path)
-        preview = " | ".join(line.strip() for line in block.text.splitlines() if line.strip())
-        if len(preview) > 60:
-            preview = preview[:57] + "..."
-
+    for pos in range(len(selected)):
+        block, frame_path, ok, err = results_by_pos[pos]
         if ok:
-            succeeded += 1
-            print(f"[{pos}/{len(selected)}] Block {block.index:04d} @ {block.start_time} -> {frame_name} :: {preview}")
+            succeeded_items.append((block, frame_path))
+            if not grid:
+                preview = " | ".join(line.strip() for line in block.text.splitlines() if line.strip())
+                if len(preview) > 60:
+                    preview = preview[:57] + "..."
+                print(
+                    f"[{pos + 1}/{len(selected)}] Block {block.index:04d} "
+                    f"@ {block.start_time} -> {frame_path.name} :: {preview}"
+                )
         else:
             failed += 1
             print(
-                f"[{pos}/{len(selected)}] Lỗi ở block {block.index:04d} @ {block.start_time}: {err}",
+                f"[{pos + 1}/{len(selected)}] Lỗi ở block {block.index:04d} @ {block.start_time}: {err}",
                 file=sys.stderr,
             )
 
-    print(f"Hoàn tất: {succeeded} ảnh thành công, {failed} ảnh lỗi.")
-    return 0 if succeeded > 0 else 1
+    if not succeeded_items:
+        print(f"Hoàn tất: 0 ảnh thành công, {failed} ảnh lỗi.", file=sys.stderr)
+        return 1
+
+    elapsed = time.perf_counter() - t0
+
+    if grid:
+        cols, rows = grid
+        per_sheet = cols * rows
+        sheets_ok = 0
+        sheets_fail = 0
+        for start in range(0, len(succeeded_items), per_sheet):
+            group = succeeded_items[start : start + per_sheet]
+            first_idx = group[0][0].index
+            last_idx = group[-1][0].index
+            sheet_name = f"grid_{first_idx:04d}_{last_idx:04d}.jpg"
+            sheet_path = output_dir / sheet_name
+            ok, err = build_grid_sheet(
+                ffmpeg_bin,
+                [p for _, p in group],
+                cols,
+                rows,
+                sheet_path,
+                quality=min(args.quality, 4),
+            )
+            if ok:
+                sheets_ok += 1
+                ids = ", ".join(f"{b.index:04d}" for b, _ in group)
+                print(f"[Grid {sheets_ok}] {sheet_name} ({len(group)} ảnh) :: {ids}")
+            else:
+                sheets_fail += 1
+                print(f"[Grid lỗi] {sheet_name}: {err}", file=sys.stderr)
+
+        if not args.keep_frames and sheets_ok > 0 and sheets_fail == 0:
+            for _, frame_path in succeeded_items:
+                if frame_path.is_file():
+                    frame_path.unlink()
+
+        elapsed = time.perf_counter() - t0
+        total_bytes = sum(f.stat().st_size for f in output_dir.glob("grid_*.jpg"))
+        print(
+            f"Hoàn tất: {len(succeeded_items)} frame -> {sheets_ok} ảnh lưới "
+            f"({total_bytes // 1024} KB), {failed} frame lỗi, {sheets_fail} lưới lỗi "
+            f"({elapsed:.1f}s)."
+        )
+        return 0 if sheets_ok > 0 else 1
+
+    total_bytes = sum(p.stat().st_size for _, p in succeeded_items)
+    print(
+        f"Hoàn tất: {len(succeeded_items)} ảnh thành công ({total_bytes // 1024} KB), "
+        f"{failed} ảnh lỗi ({elapsed:.1f}s)."
+    )
+    return 0
 
 
 if __name__ == "__main__":
