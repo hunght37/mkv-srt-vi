@@ -1,7 +1,5 @@
 # mkv-srt-vi
 
-[![CI](https://github.com/hunght37/mkv-srt-vi/actions/workflows/ci.yml/badge.svg)](https://github.com/hunght37/mkv-srt-vi/actions/workflows/ci.yml)
-
 Skill dịch phụ đề `.srt` tiếng Anh sang tiếng Việt tự nhiên kết hợp **ngữ cảnh hình ảnh trích xuất từ file `.mkv`** (không dùng Whisper, không phiên âm audio).
 
 ## Tính năng chính
@@ -34,7 +32,6 @@ mkv-srt-vi/
 │   └── srt_tool.py             # extract-srt, inspect, silences, build, clean, wrap, audit
 ├── tests/
 │   └── test_mkv_srt_vi.py      # Kiểm thử tự động (unittest, không cần pip)
-├── .github/workflows/ci.yml    # GitHub Actions CI (Python 3.11/3.12 + ffmpeg)
 ├── README.md
 └── .gitignore
 ```
