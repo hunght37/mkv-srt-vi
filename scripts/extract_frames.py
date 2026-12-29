@@ -10,6 +10,7 @@ số block + timestamp để giảm mạnh số lượt đọc ảnh và token.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -45,6 +46,13 @@ class SubtitleBlock:
     index: int
     start_time: str  # Định dạng HH:MM:SS.mmm dùng cho ffmpeg -ss
     text: str
+    start_ms: int = 0
+    end_ms: int = 0
+
+
+def parse_ms(ts: str) -> int:
+    h, m, s, ms = map(int, re.split(r"[:.,]", ts.strip()))
+    return ((h * 60 + m) * 60 + s) * 1000 + ms
 
 
 def configure_utf8_console() -> None:
@@ -140,10 +148,44 @@ def parse_srt(srt_path: Path) -> list[SubtitleBlock]:
             continue
 
         start_time = ts_match.group(1).replace(",", ".")
+        start_ms = parse_ms(ts_match.group(1))
+        end_ms = parse_ms(ts_match.group(2))
         text = "\n".join(lines[2:]).strip()
-        blocks.append(SubtitleBlock(index=block_index, start_time=start_time, text=text))
+        blocks.append(
+            SubtitleBlock(
+                index=block_index,
+                start_time=start_time,
+                text=text,
+                start_ms=start_ms,
+                end_ms=end_ms,
+            )
+        )
 
     return blocks
+
+
+def select_smart_blocks(
+    blocks: list[SubtitleBlock],
+    gap_threshold_ms: int = 1500,
+    dense_step: int = 5,
+) -> list[SubtitleBlock]:
+    """Chọn mốc chụp thông minh theo khoảng lặng chuyển cảnh.
+
+    - Luôn chụp block đầu tiên.
+    - Bắt buộc chụp ngay khi khoảng nghỉ từ block trước >= gap_threshold_ms.
+    - Trong cùng cảnh thoại dồn dập, giãn thưa theo dense_step để tránh ô trùng lặp.
+    """
+    if not blocks:
+        return []
+    selected = [blocks[0]]
+    since_last = 0
+    for prev, cur in zip(blocks, blocks[1:]):
+        gap_ms = cur.start_ms - prev.end_ms
+        since_last += 1
+        if gap_ms >= gap_threshold_ms or since_last >= dense_step:
+            selected.append(cur)
+            since_last = 0
+    return selected
 
 
 def is_non_dialogue(text: str) -> bool:
@@ -192,37 +234,51 @@ def extract_frame(
     quality: int,
     label: str | None,
     font_file: str | None,
+    keyframes_only: bool = False,
 ) -> tuple[bool, str]:
     """Chụp 1 frame JPEG nhẹ tại mốc block.start_time bằng ffmpeg."""
-    cmd = [
-        ffmpeg_bin,
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-y",
-        "-threads",
-        "1",
-        "-ss",
-        block.start_time,
-        "-i",
-        str(mkv_path),
-        "-frames:v",
-        "1",
-        "-vf",
-        build_video_filter(width, label, font_file),
-        "-q:v",
-        str(quality),
-        str(output_path),
-    ]
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    def run_once(use_nokey: bool) -> subprocess.CompletedProcess[str]:
+        cmd = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-threads",
+            "1",
+            "-ss",
+            block.start_time,
+        ]
+        if use_nokey:
+            cmd.extend(["-skip_frame", "nokey"])
+        cmd.extend([
+            "-i",
+            str(mkv_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            build_video_filter(width, label, font_file),
+            "-q:v",
+            str(quality),
+            str(output_path),
+        ])
+        return subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+
+    result = run_once(keyframes_only)
+    if (
+        keyframes_only
+        and (result.returncode != 0 or not output_path.is_file() or output_path.stat().st_size == 0)
+    ):
+        # Fallback khi mốc thời gian rơi sau keyframe cuối cùng trong GOP/video
+        result = run_once(False)
     if result.returncode != 0:
         return False, result.stderr.strip() or f"ffmpeg thoát với mã {result.returncode}"
     if not output_path.is_file() or output_path.stat().st_size == 0:
@@ -367,7 +423,75 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Không tự động bỏ qua block nhạc thuần (♪) và credit phụ đề",
     )
+    parser.add_argument(
+        "--smart",
+        action="store_true",
+        help="Chọn mốc thông minh: bắt buộc chụp sau khoảng lặng dài và nới thưa khi thoại dày",
+    )
+    parser.add_argument(
+        "--gap-threshold",
+        type=positive_int,
+        default=1500,
+        metavar="MS",
+        help="Ngưỡng khoảng nghỉ (ms) để bắt buộc chụp trong chế độ --smart (mặc định: 1500)",
+    )
+    parser.add_argument(
+        "--dense-step",
+        type=positive_int,
+        default=5,
+        metavar="N",
+        help="Bước nhảy trong cùng cảnh thoại dồn dập khi bật --smart (mặc định: 5)",
+    )
+    parser.add_argument(
+        "--keyframes-only",
+        action="store_true",
+        help="Thêm -skip_frame nokey khi giải mã MKV nặng để seek nhanh hơn (có thể lệch ±1-2s)",
+    )
     return parser
+
+
+def write_frames_manifest(
+    output_dir: Path,
+    is_partial: bool,
+    mode: str,
+    grid: tuple[int, int] | None,
+    smart: bool,
+    keyframes_only: bool,
+    new_entries: list[dict],
+) -> Path:
+    """Ghi (hoặc hợp nhất khi zoom partial) manifest frames_map.json ánh xạ ảnh -> block."""
+    manifest_path = output_dir / "frames_map.json"
+    key = "sheets" if mode == "grid" else "frames"
+    data: dict = {
+        "mode": mode,
+        "grid": f"{grid[0]}x{grid[1]}" if grid else None,
+        "smart": smart,
+        "keyframes_only": keyframes_only,
+        "sheets": [],
+        "frames": [],
+    }
+    if is_partial and manifest_path.is_file():
+        try:
+            existing = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                data["sheets"] = list(existing.get("sheets") or [])
+                data["frames"] = list(existing.get("frames") or [])
+                if existing.get("grid"):
+                    data["grid"] = existing["grid"]
+        except json.JSONDecodeError:
+            pass
+
+    existing_by_file = {item.get("file"): i for i, item in enumerate(data[key]) if isinstance(item, dict)}
+    for entry in new_entries:
+        fname = entry["file"]
+        if fname in existing_by_file:
+            data[key][existing_by_file[fname]] = entry
+        else:
+            existing_by_file[fname] = len(data[key])
+            data[key].append(entry)
+
+    manifest_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    return manifest_path
 
 
 def main() -> int:
@@ -408,7 +532,14 @@ def main() -> int:
         filtered = [b for b in filtered if not is_non_dialogue(b.text)]
         skipped_non_dialogue = before - len(filtered)
 
-    selected = filtered[::step]
+    if args.smart:
+        selected = select_smart_blocks(
+            filtered,
+            gap_threshold_ms=args.gap_threshold,
+            dense_step=args.dense_step,
+        )
+    else:
+        selected = filtered[::step]
     if not selected:
         print("Lỗi: Không còn block nào sau khi lọc để trích xuất.", file=sys.stderr)
         return 1
@@ -435,8 +566,14 @@ def main() -> int:
     print(f"SRT: {srt_path}")
     extra = f" | bỏ qua nhạc/credit={skipped_non_dialogue}" if skipped_non_dialogue else ""
     mode_info = f" | grid={grid[0]}x{grid[1]}" if grid else ""
+    sel_info = (
+        f"smart(gap>={args.gap_threshold}ms, dense={args.dense_step})"
+        if args.smart
+        else f"step={step}"
+    )
+    kf_info = " | keyframes-only" if args.keyframes_only else ""
     print(
-        f"Tổng số block: {len(all_blocks)}{extra} | step={step} | "
+        f"Tổng số block: {len(all_blocks)}{extra} | {sel_info}{kf_info} | "
         f"width={width}px | workers={args.workers}{mode_info} | Cần trích xuất: {len(selected)}"
     )
     print(f"Thư mục đầu ra: {output_dir}")
@@ -458,6 +595,7 @@ def main() -> int:
                 args.quality,
                 label,
                 font_file,
+                args.keyframes_only,
             )
             future_map[fut] = (pos, block, frame_path)
 
@@ -499,6 +637,7 @@ def main() -> int:
         sheets_ok = 0
         sheets_fail = 0
         created_sheets: list[Path] = []
+        sheet_entries: list[dict] = []
         for start in range(0, len(succeeded_items), per_sheet):
             group = succeeded_items[start : start + per_sheet]
             first_idx = group[0][0].index
@@ -516,6 +655,13 @@ def main() -> int:
             if ok:
                 sheets_ok += 1
                 created_sheets.append(sheet_path)
+                sheet_entries.append({
+                    "file": sheet_name,
+                    "blocks": [b.index for b, _ in group],
+                    "start_block": first_idx,
+                    "end_block": last_idx,
+                    "timestamps": [b.start_time for b, _ in group],
+                })
                 ids = ", ".join(f"{b.index:04d}" for b, _ in group)
                 print(f"[Grid {sheets_ok}] {sheet_name} ({len(group)} ảnh) :: {ids}")
             else:
@@ -527,6 +673,12 @@ def main() -> int:
                 if frame_path.is_file():
                     frame_path.unlink()
 
+        if sheet_entries:
+            manifest_path = write_frames_manifest(
+                output_dir, is_partial, "grid", grid, args.smart, args.keyframes_only, sheet_entries
+            )
+            print(f"Manifest: {manifest_path}")
+
         elapsed = time.perf_counter() - t0
         total_bytes = sum(f.stat().st_size for f in created_sheets if f.is_file())
         print(
@@ -536,6 +688,14 @@ def main() -> int:
         )
         return 0 if sheets_ok > 0 else 1
 
+    frame_entries = [
+        {"file": p.name, "block": b.index, "timestamp": b.start_time}
+        for b, p in succeeded_items
+    ]
+    manifest_path = write_frames_manifest(
+        output_dir, is_partial, "frames", None, args.smart, args.keyframes_only, frame_entries
+    )
+    print(f"Manifest: {manifest_path}")
     total_bytes = sum(p.stat().st_size for _, p in succeeded_items)
     print(
         f"Hoàn tất: {len(succeeded_items)} ảnh thành công ({total_bytes // 1024} KB), "

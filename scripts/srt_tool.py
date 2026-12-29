@@ -5,10 +5,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -716,6 +718,44 @@ def _parse_time_value(value: int | str) -> int:
     return parse_ms(str(value))
 
 
+def parse_silence_ranges(spec: str) -> list[tuple[str, int, int]]:
+    """Parse --ranges từ file JSON hoặc chuỗi 'start-end;start-end'."""
+    p = Path(spec).expanduser()
+    items: list[tuple[str, int, int]] = []
+    if p.is_file():
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        if not isinstance(data, list):
+            raise ValueError("File --ranges phải là JSON list.")
+        for idx, entry in enumerate(data, start=1):
+            if isinstance(entry, dict):
+                label = str(entry.get("id", f"R{idx}"))
+                s_ms = _parse_time_value(entry["start"])
+                e_ms = _parse_time_value(entry["end"])
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 2:
+                label = f"R{idx}"
+                s_ms = _parse_time_value(entry[0])
+                e_ms = _parse_time_value(entry[1])
+            else:
+                raise ValueError(f"Mục --ranges không hợp lệ: {entry!r}")
+            if e_ms <= s_ms:
+                raise ValueError(f"Khoảng {label} có end <= start.")
+            items.append((label, s_ms, e_ms))
+        return items
+
+    for idx, chunk in enumerate(re.split(r"\s*;\s*", spec.strip()), start=1):
+        if not chunk:
+            continue
+        parts = re.split(r"\s*(?:-->|\.\.|-)\s*", chunk)
+        if len(parts) != 2:
+            raise ValueError(f"Định dạng --ranges không hợp lệ: {chunk!r} (dùng start-end;start-end)")
+        s_ms = parse_ms(parts[0])
+        e_ms = parse_ms(parts[1])
+        if e_ms <= s_ms:
+            raise ValueError(f"Khoảng R{idx} có end <= start: {chunk!r}")
+        items.append((f"R{idx}", s_ms, e_ms))
+    return items
+
+
 def cmd_silences(args: argparse.Namespace) -> int:
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -725,6 +765,52 @@ def cmd_silences(args: argparse.Namespace) -> int:
     if not mkv_path.is_file():
         print(f"Lỗi: Không tìm thấy file video: {mkv_path}", file=sys.stderr)
         return 1
+
+    if args.ranges:
+        try:
+            ranges = parse_silence_ranges(args.ranges)
+        except (ValueError, KeyError, json.JSONDecodeError) as exc:
+            print(f"Lỗi --ranges: {exc}", file=sys.stderr)
+            return 1
+        if not ranges:
+            print("Lỗi: --ranges không có khoảng thời gian nào.", file=sys.stderr)
+            return 1
+        workers = max(1, min(args.workers, len(ranges)))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                (label, s_ms, e_ms, pool.submit(detect_silences, ffmpeg_bin, mkv_path, s_ms, e_ms, args.noise, args.min_dur))
+                for label, s_ms, e_ms in ranges
+            ]
+            results = [(label, s_ms, e_ms, fut.result()) for label, s_ms, e_ms, fut in futs]
+
+        if args.json:
+            payload = [
+                {
+                    "id": label,
+                    "start": fmt_ms(s_ms),
+                    "end": fmt_ms(e_ms),
+                    "silences": [
+                        {"start": fmt_ms(a), "end": fmt_ms(b), "dur": round(d, 3)}
+                        for a, b, d in hits
+                    ],
+                }
+                for label, s_ms, e_ms, hits in results
+            ]
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0
+
+        for label, s_ms, e_ms, hits in results:
+            print(f"[{label}] {fmt_ms(s_ms)} --> {fmt_ms(e_ms)}")
+            if not hits:
+                print("  (không phát hiện khoảng lặng)")
+            else:
+                for abs_s, abs_e, dur_s in hits:
+                    print(f"  {fmt_ms(abs_s)} --> {fmt_ms(abs_e)}  (dur={dur_s:.3f}s)")
+        return 0
+
+    if not args.start_ts or not args.end_ts:
+        print("Lỗi: Cần truyền <start_ts> <end_ts> hoặc --ranges.", file=sys.stderr)
+        return 1
     base_ms = parse_ms(args.start_ts)
     end_ms = parse_ms(args.end_ts)
     if end_ms <= base_ms:
@@ -732,6 +818,13 @@ def cmd_silences(args: argparse.Namespace) -> int:
         return 1
 
     hits = detect_silences(ffmpeg_bin, mkv_path, base_ms, end_ms, args.noise, args.min_dur)
+    if args.json:
+        print(json.dumps(
+            [{"start": fmt_ms(a), "end": fmt_ms(b), "dur": round(d, 3)} for a, b, d in hits],
+            ensure_ascii=False,
+            indent=2,
+        ))
+        return 0
     if not hits:
         print("Không phát hiện khoảng lặng nào (thử nâng --noise lên -24 hoặc -22).")
         return 0
@@ -1091,10 +1184,14 @@ def build_parser() -> argparse.ArgumentParser:
     px.add_argument("--list", action="store_true", help="Chỉ liệt kê các track phụ đề trong file .mkv")
     px.set_defaults(func=cmd_extract_srt)
 
+    default_workers = max(1, min(4, os.cpu_count() or 2))
     ps = sub.add_parser("silences", help="Dò khoảng lặng âm thanh thật trong .mkv để cắt/tái cân bằng timeline.")
     ps.add_argument("mkv")
-    ps.add_argument("start_ts", help="VD: 00:42:00,500")
-    ps.add_argument("end_ts", help="VD: 00:42:05,500")
+    ps.add_argument("start_ts", nargs="?", help="VD: 00:42:00,500")
+    ps.add_argument("end_ts", nargs="?", help="VD: 00:42:05,500")
+    ps.add_argument("--ranges", help="Chuỗi 'start-end;start-end' hoặc file JSON list để dò hàng loạt 1 lệnh")
+    ps.add_argument("--workers", type=int, default=default_workers, help=f"Số ffmpeg song song với --ranges (mặc định: {default_workers})")
+    ps.add_argument("--json", action="store_true", help="Xuất kết quả dạng JSON")
     ps.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB (mặc định: -28)")
     ps.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu giây (mặc định: 0.10)")
     ps.set_defaults(func=cmd_silences)

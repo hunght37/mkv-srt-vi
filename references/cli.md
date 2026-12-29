@@ -39,11 +39,16 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 | `--start-block N` | *(từ đầu)* | Chỉ trích xuất từ số block `N` trở đi |
 | `--end-block N` | *(đến cuối)* | Chỉ trích xuất đến số block `N` (`>= --start-block`) |
 | `--keep-non-dialogue` | *(tắt)* | Không tự động bỏ qua block nhạc thuần (`♪`) và credit phụ đề |
+| `--smart` | *(tắt)* | Chọn mốc theo khoảng lặng chuyển cảnh thay vì `step` cứng |
+| `--gap-threshold MS` | `1500` | Ngưỡng khoảng nghỉ (ms) để bắt buộc chụp ngay khi bật `--smart` |
+| `--dense-step N` | `5` | Bước nhảy trong cùng cảnh thoại dồn dập khi bật `--smart` |
+| `--keyframes-only` | *(tắt)* | Thêm `-skip_frame nokey` giúp seek nhanh hơn trên MKV nặng (có thể lệch `±1–2s`) |
 
 ### Đặt tên file & mã thoát
 
 - Chế độ lưới (`--grid 4x4`): lưu `grid_XXXX_YYYY.jpg` (tự xóa tile lẻ nếu ghép toàn bộ thành công và không đặt `--keep-frames`).
 - Chế độ ảnh lẻ (không có `--grid`): lưu `frame_XXXX.jpg`.
+- **Manifest `frames_map.json`:** luôn được xuất trong `--out-dir`, ánh xạ `file → blocks` / `timestamps` (tự hợp nhất thay vì ghi đè khi chạy phóng cận `--start-block`/`--end-block`) để mỗi batch `≤ 100` block mở đúng ảnh lưới cần xem.
 - Mã thoát: `0` khi tạo được ít nhất 1 ảnh (hoặc 1 lưới); `1` khi thiếu `ffmpeg`, thiếu file đầu vào, không còn block sau lọc, hoặc toàn bộ frame/lưới lỗi.
 - Khi chạy phóng cận theo khoảng (`--start-block` hoặc `--end-block`), script **tự giữ nguyên** ảnh `grid_*.jpg` / `frame_*.jpg` cũ trong thư mục đầu ra (chỉ ghi đè đúng tên file trùng nếu có).
 - Nếu không tìm thấy font hệ thống cho nhãn `drawtext`, script in cảnh báo và vẫn tạo ảnh lưới không có nhãn.
@@ -51,10 +56,13 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 ### Ví dụ
 
 ```bash
-# Chế độ khuyến nghị: lưới 4x4, step=3, chạy song song, tự bỏ nhạc/credit
+# Chế độ thông minh cho MKV nặng: chụp bắt buộc sau gap >= 1.5s, nới thưa thoại dày, seek keyframe, lưới 4x4
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" --smart --keyframes-only --grid 4x4 --out-dir "./temp_frames"
+
+# Bước nhảy cố định: lưới 4x4, step=3, chạy song song, tự bỏ nhạc/credit
 python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" 3 --grid 4x4 --out-dir "./temp_frames"
 
-# Phóng cận đúng 1 đoạn chuyển cảnh nhanh (không cần trích xuất lại cả tập)
+# Phóng cận đúng 1 đoạn chuyển cảnh nhanh (không cần trích xuất lại cả tập, giữ nguyên lưới cũ)
 python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" 1 --start-block 100 --end-block 140 --out-dir "./temp_frames"
 
 # Ảnh lẻ kích thước 640px, tùy chỉnh số worker
@@ -95,19 +103,24 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--bat
 
 Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, xuất từng dòng dạng `0012 [00:01:02,100-->00:01:04,200 gap=170ms] ... | FLAGS: unfinished,merge_next`. Dùng `--out-dir` để ghi `batch_01.txt`, `batch_02.txt`... hoặc `--batch-num K` để in thẳng 1 batch ra stdout.
 
-### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu
+### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu (đơn hoặc hàng loạt)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "<mkv>" <start_ts> <end_ts> [--noise -28] [--min-dur 0.10]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "<mkv>" <start_ts> <end_ts> [--noise -28] [--min-dur 0.10] [--json]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "<mkv>" --ranges "<ranges_or_json>" [--workers N] [--noise -28] [--min-dur 0.10] [--json]
 ```
 
 Ví dụ:
 
 ```bash
+# 1 cửa sổ đơn
 python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "video.mkv" 00:42:00,500 00:42:05,500 --noise -26 --min-dur 0.12
+
+# Nhiều cửa sổ trong 1 lệnh (chuỗi inline phân tách bằng ';', hoặc truyền đường dẫn file JSON list)
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "video.mkv" --ranges "00:05:10,000-00:05:14,500;00:42:00,500-00:42:05,500" --json
 ```
 
-In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo mốc thời gian tuyệt đối trong video.
+In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo mốc thời gian tuyệt đối trong video (hoặc JSON có cấu trúc khi thêm `--json`).
 
 ### `build` — Lắp bản dịch JSON đúng timestamp gốc (hỗ trợ `merge` / `split` / `rebalance`)
 

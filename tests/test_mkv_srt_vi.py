@@ -524,6 +524,119 @@ class ExtractFramesTests(unittest.TestCase):
             self.assertTrue((out_dir / "frame_0002.jpg").is_file())
             self.assertTrue((out_dir / "frame_0003.jpg").is_file())
 
+            manifest = json.loads((out_dir / "frames_map.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["sheets"]), 1)
+            self.assertEqual(manifest["sheets"][0]["blocks"], [1, 2, 3, 4])
+            self.assertEqual([f["block"] for f in manifest["frames"]], [2, 3])
+
+    def test_select_smart_blocks_forces_gap_and_thins_dense_scene(self):
+        blocks = [
+            extract_frames.SubtitleBlock(1, "00:00:01.000", "a", 1000, 1500),
+            extract_frames.SubtitleBlock(2, "00:00:01.600", "b", 1600, 2100),  # gap 100
+            extract_frames.SubtitleBlock(3, "00:00:02.200", "c", 2200, 2700),  # gap 100
+            extract_frames.SubtitleBlock(4, "00:00:02.800", "d", 2800, 3300),  # gap 100
+            extract_frames.SubtitleBlock(5, "00:00:03.400", "e", 3400, 3900),  # gap 100 -> dense_step=4 hits!
+            extract_frames.SubtitleBlock(6, "00:00:04.000", "f", 4000, 4500),  # gap 100
+            extract_frames.SubtitleBlock(7, "00:00:06.500", "g", 6500, 7000),  # gap 2000 >= 1500 -> forced!
+            extract_frames.SubtitleBlock(8, "00:00:07.100", "h", 7100, 7600),  # gap 100
+        ]
+        chosen = extract_frames.select_smart_blocks(blocks, gap_threshold_ms=1500, dense_step=4)
+        self.assertEqual([b.index for b in chosen], [1, 5, 7])
+
+    @unittest.skipUnless(HAS_FFMPEG, "Cần ffmpeg để test --smart --keyframes-only và frames_map.json")
+    def test_smart_keyframes_only_grid_and_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub = d / "ep.srt"
+            sub.write_text(
+                "1\r\n00:00:00,200 --> 00:00:00,400\r\nDense 1.\r\n\r\n"
+                "2\r\n00:00:00,500 --> 00:00:00,700\r\nDense 2.\r\n\r\n"
+                "3\r\n00:00:00,800 --> 00:00:01,000\r\nDense 3.\r\n\r\n"
+                "4\r\n00:00:02,800 --> 00:00:03,200\r\nNew scene!\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            mkv = d / "ep.mkv"
+            make_synthetic_mkv_with_subs(mkv, [(sub, "eng", "English", 1, 0)])
+            out_dir = d / "frames"
+
+            res = run_cli(
+                EXTRACT_FRAMES_PATH, str(mkv), str(sub),
+                "--smart", "--gap-threshold", "1500", "--dense-step", "5",
+                "--keyframes-only", "--grid", "2x2",
+                "--out-dir", str(out_dir),
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            manifest_path = out_dir / "frames_map.json"
+            self.assertTrue(manifest_path.is_file())
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertTrue(manifest["smart"])
+            self.assertTrue(manifest["keyframes_only"])
+            self.assertEqual(manifest["sheets"][0]["file"], "grid_0001_0004.jpg")
+            self.assertEqual(manifest["sheets"][0]["blocks"], [1, 4])
+            self.assertGreater((out_dir / "grid_0001_0004.jpg").stat().st_size, 0)
+
+
+class SilencesRangesTests(unittest.TestCase):
+    def test_parse_silence_ranges_inline_and_json_file(self):
+        inline = srt_tool.parse_silence_ranges(
+            "00:01:00,000-00:01:05,000;00:05:10,200..00:05:14,000"
+        )
+        self.assertEqual(
+            inline,
+            [("R1", 60000, 65000), ("R2", 310200, 314000)],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            rf = Path(tmp) / "ranges.json"
+            rf.write_text(
+                json.dumps([
+                    {"id": "b80", "start": "00:42:00,500", "end": "00:42:05,500"},
+                    ["00:10:00,000", "00:10:03,000"],
+                ]),
+                encoding="utf-8",
+            )
+            parsed = srt_tool.parse_silence_ranges(str(rf))
+            self.assertEqual(
+                parsed,
+                [("b80", 2520500, 2525500), ("R2", 600000, 603000)],
+            )
+
+        with self.assertRaises(ValueError):
+            srt_tool.parse_silence_ranges("00:01:05,000-00:01:00,000")
+
+    def test_cmd_silences_ranges_json_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mkv = Path(tmp) / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            args = argparse.Namespace(
+                mkv=str(mkv),
+                start_ts=None,
+                end_ts=None,
+                ranges="00:00:01,000-00:00:03,000;00:00:10,000-00:00:12,000",
+                workers=2,
+                json=True,
+                noise=-28,
+                min_dur=0.10,
+            )
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(srt_tool.shutil, "which", return_value="ffmpeg"),
+                mock.patch.object(
+                    srt_tool,
+                    "detect_silences",
+                    side_effect=lambda _ff, _m, s, e, _n, _d: [(s + 900, s + 1100, 0.2)],
+                ),
+                redirect_stdout(stdout),
+            ):
+                rc = srt_tool.cmd_silences(args)
+            self.assertEqual(rc, 0)
+            data = json.loads(stdout.getvalue())
+            self.assertEqual(len(data), 2)
+            self.assertEqual(data[0]["id"], "R1")
+            self.assertEqual(data[0]["silences"][0]["start"], "00:00:01,900")
+            self.assertEqual(data[1]["id"], "R2")
+            self.assertEqual(data[1]["silences"][0]["start"], "00:00:10,900")
+
 
 class BuildOpsAndBatchDumpTests(unittest.TestCase):
     def test_structured_build_merge_split_rebalance(self):

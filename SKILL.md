@@ -41,17 +41,17 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<đường_d
 
   - **Quy tắc cứng:** **CHỈ lấy track tiếng Anh thường (`eng`, text, không `forced`), TUYỆT ĐỐI KHÔNG lấy `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu không có track hợp lệ, script dừng với lỗi — không tự fallback sang SDH; báo lại người dùng. File tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
 
-- Trích xuất ảnh ngữ cảnh dạng lưới bằng [extract_frames.py](./scripts/extract_frames.py) (tự kiểm tra `ffmpeg`, chạy song song, tự bỏ qua block nhạc/credit, gắn nhãn `#block HH:MM:SS` lên từng ô):
+- Trích xuất ảnh ngữ cảnh dạng lưới bằng [extract_frames.py](./scripts/extract_frames.py) (tự kiểm tra `ffmpeg`, chạy song song, tự bỏ qua block nhạc/credit, gắn nhãn `#block HH:MM:SS`, xuất `frames_map.json`):
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3 --grid 4x4 --out-dir "./temp_frames"
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" --smart --keyframes-only --grid 4x4 --out-dir "./temp_frames"
 ```
 
-- Cảnh cắt nhanh hoặc nhiều nhân vật mới: giảm `step` xuống `1`–`2` kèm `--start-block` / `--end-block` (script tự giữ nguyên ảnh lưới cũ trong cùng `--out-dir`). Luôn đặt đường dẫn trong dấu ngoặc kép. Chi tiết mọi cờ lệnh xem [references/cli.md](./references/cli.md).
+- `--smart` tự chụp bắt buộc ngay sau khoảng lặng dài (`>= 1.5s`) và nới thưa khi thoại dày (`dense=5`); `--keyframes-only` seek nhanh hơn trên MKV nặng (`2–3 GB`). Cảnh cần xem đúng khung hình hoặc chuyển cảnh sát nhau: chạy phóng cận với `step=1 --start-block <A> --end-block <B>` (không dùng `--keyframes-only`; script tự giữ nguyên ảnh lưới cũ và hợp nhất `frames_map.json`). Chi tiết mọi cờ lệnh xem [references/cli.md](./references/cli.md).
 
 ### Bước 4: Xem ảnh ngữ cảnh theo số thứ tự block
 
-Mở ảnh lưới `temp_frames/grid_XXXX_YYYY.jpg` (hoặc `frame_XXXX.jpg`) tương ứng với các block thoại để xác định:
+Mở `temp_frames/frames_map.json` để tra đúng các ảnh lưới `grid_XXXX_YYYY.jpg` thuộc batch đang dịch (hoặc `frame_XXXX.jpg`), rồi quan sát để xác định:
 - Ai đang nói / nghe (tránh nhầm người nói ngoài khung hình).
 - Giới tính, tuổi ước lượng, trang phục/nghề nghiệp, vị thế xã hội.
 - Quan hệ/vai vế (cấp trên–cấp dưới, gia đình, bạn bè, người lạ, đối đầu).
@@ -102,7 +102,7 @@ Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [referenc
 | `extract-srt` | Tách track tiếng Anh thường từ `.mkv` (`--list` để xem track; từ chối SDH/forced) |
 | `inspect` | Quét nhạc/credit, cặp câu cắt vụn, lệch ranh giới câu và dòng `> 42` ký tự |
 | `batch-dump` | Xuất phụ đề gọn theo batch `≤ 100` block kèm cờ `merge_next` / `dangling_next` |
-| `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` khi tách/dời ranh giới câu |
+| `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` (đơn hoặc `--ranges` hàng loạt) |
 | `build` | Ghép JSON bản dịch đúng timestamp gốc (hỗ trợ `merge`/`split`/`rebalance`, `--mkv`, `--spec`) |
 | `clean` | Lọc nhạc/credit, tách dòng nhạc trộn và đánh số `1..N` |
 | `wrap` | Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài (hỗ trợ `--spec`/`--terms`) |
