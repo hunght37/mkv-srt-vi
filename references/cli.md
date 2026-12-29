@@ -174,3 +174,39 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--m
   - Còn sót ký hiệu `♪` hoặc credit phụ đề (`Captioning sponsored by`, `Captioned by`, `Media Access Group`, `wgbh.org`, `Subtitles by`).
   - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
 - **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, hoặc mốc đầu/cuối lệch so với `--orig` sau khi lọc nhạc/credit.
+
+---
+
+## 3. `scripts/mux_vi_and_cleanup.py`
+
+Cần **`mkvmerge`** (thuộc bộ [MKVToolNix](https://mkvtoolnix.download/)). Sau khi dịch và kiểm tra `audit` hoàn tất, script tự động:
+1. Chỉ chọn các file `.mkv` đã có file `.vi.srt` tương ứng (dung lượng `> 0`).
+2. Xóa các file `.eng.srt` đã tách (trừ khi đặt `--keep-eng-srt`).
+3. Gỡ toàn bộ track phụ đề `SDH` / `HI` / `CC` / `hearing_impaired`, giữ track phụ đề gốc thường (tắt mặc định) và mux `.vi.srt` (`language=vie`, mặc định) vào file `.mkv` mới tại `--out-dir` (không ghi đè `.mkv` gốc).
+4. Kiểm tra lại bằng `mkvmerge -J` để bảo đảm không còn track `SDH` nào trong file đầu ra.
+
+### Cú pháp
+
+```text
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" [--src-dir DIR] [--out-dir DIR] [--glob PATTERN] [--recursive] [--track-name NAME] [--keep-eng-srt] [--dry-run]
+```
+
+| Cờ | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `--src-dir DIR` | thư mục hiện tại | Thư mục chứa `.mkv`, `.eng.srt` và `.vi.srt` |
+| `--out-dir DIR` | `<src-dir>/mux` | Thư mục lưu file `.mkv` mới đã mux |
+| `--glob PATTERN` | `*.mkv` | Mẫu file MKV cần xử lý |
+| `--recursive` | *(tắt)* | Quét cả thư mục con |
+| `--track-name NAME` | `Tiếng Việt` | Tên track phụ đề tiếng Việt |
+| `--keep-eng-srt` | *(tắt)* | Giữ lại file `.eng.srt` thay vì xóa |
+| `--dry-run` | *(tắt)* | Chỉ xem trước danh sách file sẽ xóa và mux |
+
+### Ví dụ
+
+```bash
+# Xem trước trước khi xóa .eng.srt và mux
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./shows" --out-dir "./mux" --dry-run
+
+# Chạy thật cho toàn bộ tập đã có .vi.srt
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./shows" --out-dir "./mux"
+```

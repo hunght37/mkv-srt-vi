@@ -20,8 +20,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 SRT_TOOL_PATH = SCRIPTS_DIR / "srt_tool.py"
 EXTRACT_FRAMES_PATH = SCRIPTS_DIR / "extract_frames.py"
+MUX_CLEANUP_PATH = SCRIPTS_DIR / "mux_vi_and_cleanup.py"
 
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+HAS_MKVMERGE = bool(shutil.which("mkvmerge"))
 
 
 def load_module(name: str, path: Path):
@@ -35,6 +37,7 @@ def load_module(name: str, path: Path):
 
 srt_tool = load_module("srt_tool_under_test", SRT_TOOL_PATH)
 extract_frames = load_module("extract_frames_under_test", EXTRACT_FRAMES_PATH)
+mux_cleanup = load_module("mux_vi_and_cleanup_under_test", MUX_CLEANUP_PATH)
 
 
 def run_cli(script_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -846,6 +849,101 @@ class ProtectedTermsAndAbbrevTests(unittest.TestCase):
             srt_tool.SrtBlock(2, 1100, 3000, "nhà thờ St. Simon nhé."),
         ]
         self.assertEqual(srt_tool.find_dangling_pairs(blocks), [])
+
+
+class MuxViAndCleanupTests(unittest.TestCase):
+    def test_is_sdh_track_and_split_subtitle_tracks(self):
+        info = {
+            "tracks": [
+                {"id": 0, "type": "video", "properties": {"language": "und"}},
+                {"id": 1, "type": "audio", "properties": {"language": "eng"}},
+                {"id": 2, "type": "subtitles", "properties": {"language": "eng", "track_name": ""}},
+                {"id": 3, "type": "subtitles", "properties": {"language": "eng", "track_name": "SDH"}},
+                {"id": 4, "type": "subtitles", "properties": {"language": "eng", "track_name": "English [CC]"}},
+                {"id": 5, "type": "subtitles", "properties": {"language": "eng", "hearing_impaired_flag": True}},
+                {"id": 6, "type": "subtitles", "properties": {"language": "eng", "track_name": "English (HI)"}},
+                {"id": 7, "type": "subtitles", "properties": {"language": "eng", "track_name": "English Forced"}},
+            ]
+        }
+        keep_ids, sdh_ids = mux_cleanup.split_subtitle_tracks(info)
+        self.assertEqual(keep_ids, [2, 7])
+        self.assertEqual(sdh_ids, [3, 4, 5, 6])
+
+    def test_find_targets_requires_non_empty_vi_srt_and_dry_run_preserves_eng(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mkv_done = d / "ep01.mkv"
+            mkv_done.write_bytes(b"fake")
+            (d / "ep01.eng.srt").write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8")
+            (d / "ep01.vi.srt").write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nChào.\r\n", encoding="utf-8")
+
+            mkv_pending = d / "ep02.mkv"
+            mkv_pending.write_bytes(b"fake")
+            (d / "ep02.eng.srt").write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8")
+
+            targets = mux_cleanup.find_targets(d, "*.mkv", recursive=False)
+            self.assertEqual([t[0].name for t in targets], ["ep01.mkv"])
+
+            fake_info = {"tracks": [{"id": 2, "type": "subtitles", "properties": {"language": "eng"}}]}
+            with (
+                mock.patch.object(mux_cleanup, "find_mkvmerge", return_value="mkvmerge"),
+                mock.patch.object(mux_cleanup, "identify_mkv", return_value=fake_info),
+                mock.patch.object(sys, "argv", [str(MUX_CLEANUP_PATH), "--src-dir", str(d), "--out-dir", str(d / "out"), "--dry-run"]),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = mux_cleanup.main()
+            self.assertEqual(rc, 0)
+            self.assertTrue((d / "ep01.eng.srt").is_file())
+            self.assertTrue((d / "ep02.eng.srt").is_file())
+            self.assertFalse((d / "out").exists())
+
+    @unittest.skipUnless(HAS_FFMPEG and HAS_MKVMERGE, "Cần ffmpeg & mkvmerge để test mux MKV thật")
+    def test_real_mkv_deletes_eng_srt_strips_sdh_and_muxes_vi_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            out_dir = d / "mux"
+            eng_srt = d / "sample.eng.srt"
+            sdh_srt = d / "sample.sdh.srt"
+            vi_srt = d / "sample.vi.srt"
+            eng_srt.write_text("1\r\n00:00:00,200 --> 00:00:01,500\r\nWatch out!\r\n", encoding="utf-8", newline="")
+            sdh_srt.write_text("1\r\n00:00:00,200 --> 00:00:01,500\r\n[ALARM]\r\n", encoding="utf-8", newline="")
+            vi_srt.write_text("1\r\n00:00:00,200 --> 00:00:01,500\r\nCoi chừng!\r\n", encoding="utf-8", newline="")
+
+            mkv = d / "sample.mkv"
+            make_synthetic_mkv_with_subs(
+                mkv,
+                [
+                    (eng_srt, "eng", "English", 0, 0),
+                    (sdh_srt, "eng", "SDH", 1, 1),
+                ],
+            )
+            sdh_srt.unlink()
+
+            res = run_cli(
+                MUX_CLEANUP_PATH,
+                "--src-dir", str(d),
+                "--out-dir", str(out_dir),
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertFalse(eng_srt.exists(), "Phải xóa file .eng.srt sau khi xong")
+            self.assertTrue(vi_srt.is_file(), "Phải giữ lại file .vi.srt")
+            self.assertTrue(mkv.is_file(), "Phải giữ lại file .mkv gốc")
+
+            out_mkv = out_dir / "sample.mkv"
+            self.assertTrue(out_mkv.is_file())
+            out_info = mux_cleanup.identify_mkv(shutil.which("mkvmerge"), out_mkv)
+            keep_ids, sdh_ids = mux_cleanup.split_subtitle_tracks(out_info)
+            self.assertEqual(sdh_ids, [], "Không được còn track SDH trong file đầu ra")
+            subs = [t for t in out_info["tracks"] if t["type"] == "subtitles"]
+            self.assertEqual(len(subs), 2)
+            self.assertEqual(len(keep_ids), 2)
+            eng_out = [t for t in subs if t["properties"].get("language") == "eng"]
+            vie_out = [t for t in subs if t["properties"].get("language") == "vie"]
+            self.assertEqual(len(eng_out), 1)
+            self.assertFalse(eng_out[0]["properties"].get("default_track"))
+            self.assertEqual(len(vie_out), 1)
+            self.assertTrue(vie_out[0]["properties"].get("default_track"))
+            self.assertEqual(vie_out[0]["properties"].get("track_name"), "Tiếng Việt")
 
 
 if __name__ == "__main__":

@@ -118,3 +118,8 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" --or
    Xác nhận: số thứ tự `1..N`, `start < end` không chồng lấn, không sót `♪`/credit, thẻ `<i>` cân đối, mọi dòng `≤ 42` ký tự, không ngắt dòng thừa, không sót câu tiếng Anh ngoài tên riêng/thuật ngữ chủ đích.
 3. Cập nhật `specs/<tên_phim>.spec.md` nếu có nhân vật mới hoặc mốc đổi quan hệ.
 4. Xóa thư mục tạm `temp_frames/` sau khi đã xác nhận file `.vi.srt` hoàn chỉnh.
+5. *(Tùy chọn, cần `mkvmerge`)* Dọn `.eng.srt` đã tách, gỡ track `SDH` và mux `.vi.srt` (`vie`, mặc định) thành file `.mkv` mới bằng [mux_vi_and_cleanup.py](./scripts/mux_vi_and_cleanup.py):
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "<thư_mục_chứa_mkv>" --out-dir "<thư_mục_xuất>"
+```
