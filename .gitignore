@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+temp_frames/
+specs/
+*.mkv
+*.mp4
+*.avi
+*.srt
+.DS_Store
+Thumbs.db
