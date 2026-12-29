@@ -11,135 +11,109 @@ description: >-
 
 # Dịch phụ đề `.srt` Anh → Việt có ngữ cảnh hình ảnh (`.mkv`)
 
-Skill này dùng hình ảnh trích xuất trực tiếp từ file `.mkv` để xác định ngữ cảnh giao tiếp (ai đang nói, giới tính, tuổi tác, vai vế, biểu cảm, bối cảnh) rồi dịch file `.srt` tiếng Anh có sẵn sang tiếng Việt tự nhiên. Không dùng Whisper và không tách âm thanh.
+Skill này dùng ảnh trích xuất trực tiếp từ `.mkv` để xác định ngữ cảnh giao tiếp (người nói, giới tính, tuổi tác, vai vế, biểu cảm, bối cảnh) rồi dịch `.srt` tiếng Anh sang tiếng Việt tự nhiên. Không dùng Whisper, không tách âm thanh.
 
-## Khi nào dùng
+- **Khi dùng:** người dùng đưa `.mkv` kèm `.srt` tiếng Anh, hoặc chỉ đưa `.mkv` có mux sẵn track tiếng Anh thường (non-SDH).
+- **Không dùng:** khi `.mkv` chỉ có SDH / ảnh PGS hoặc khi chỉ dịch thuần văn bản không có video.
+- **Tài liệu đầy đủ các cờ lệnh CLI:** [references/cli.md](./references/cli.md).
 
-- Người dùng cung cấp file video `.mkv` kèm file `.srt` tiếng Anh, **hoặc** chỉ cung cấp `.mkv` có mux sẵn track phụ đề tiếng Anh thường (không-SDH).
-- Cần giữ xưng hô tiếng Việt chính xác và nhất quán theo nhân vật, vai vế, sắc thái biểu cảm.
-- Không dùng khi file `.mkv` không có track phụ đề tiếng Anh dạng text (ví dụ chỉ có SDH/ảnh PGS) hoặc khi chỉ cần dịch thuần văn bản không có file video.
-
-## Quy trình bắt buộc
-
-Thực hiện đúng thứ tự 7 bước sau mỗi khi người dùng đưa file `.mkv` (và `.srt` nếu có):
+## Quy trình bắt buộc (7 bước)
 
 ### Bước 1: Nạp hoặc chuẩn bị file đặc tả riêng của bộ phim
 
-Mỗi bộ phim/series có đặc thù xưng hô, bối cảnh và thuật ngữ riêng — không áp dụng cứng quy tắc của phim này cho phim khác và không ghi quy tắc riêng của một phim vào `SKILL.md`.
+Không áp dụng cứng quy tắc phim này cho phim khác và không ghi quy tắc riêng của một phim vào `SKILL.md`.
 
-- Xác định tên bộ phim (bỏ phần số tập như `S01E01`, `Ep01`...) và kiểm tra xem đã có file đặc tả riêng `specs/<tên_phim>.spec.md` trong thư mục làm việc hiện tại hoặc thư mục chứa video/`.srt` chưa.
-- **Nếu đã có:** đọc toàn bộ file đặc tả trước khi dịch và tuân thủ tuyệt đối các quy tắc xưng hô, điều kiện chuyển đổi xưng hô, thuật ngữ và lưu ý riêng đã khóa trong đó.
-- **Nếu chưa có** (tập đầu tiên hoặc phim lẻ): tiếp tục Bước 2–5 để tạo mới file `specs/<tên_phim>.spec.md` cho riêng bộ phim này.
+- Bỏ phần số tập (`S01E01`, `Ep01`...) để xác định tên phim và tìm `specs/<tên_phim>.spec.md` trong thư mục làm việc hoặc thư mục chứa video.
+- **Nếu đã có:** đọc toàn bộ và tuân thủ tuyệt đối xưng hô, điều kiện chuyển đổi và thuật ngữ đã khóa.
+- **Nếu chưa có:** tiếp tục Bước 2–5 để tạo mới `specs/<tên_phim>.spec.md`.
 
 ### Bước 2: Tra cứu quan hệ nhân vật (nếu có)
 
-- Nếu chưa có file đặc tả hoặc tập này có nhân vật/bối cảnh mới, và người dùng cung cấp tên phim/tập phim hoặc link từ Fandom (`fandom.com`), Wikipedia, IMDb, hay TV Tropes (`tvtropes.org`), hãy đọc thông tin nhân vật và mục *Relationships / Characters* để nắm rõ vai vế, mối quan hệ và sắc thái tính cách từng người.
+Nếu chưa có file đặc tả hoặc tập có nhân vật/bối cảnh mới, và người dùng đưa tên phim/tập phim hoặc link Fandom, Wikipedia, IMDb, TV Tropes, hãy đọc mục *Characters / Relationships* để nắm vai vế và sắc thái nhân vật.
 
 ### Bước 3: Tách phụ đề `.srt` tiếng Anh (nếu chưa có) và trích xuất ảnh ngữ cảnh
 
-- Nếu người dùng **chưa đưa file `.srt` rời**, tự tách track phụ đề tiếng Anh mux sẵn bằng [srt_tool.py](./scripts/srt_tool.py):
+- Nếu chưa có file `.srt` rời, tách track tiếng Anh mux sẵn bằng [srt_tool.py](./scripts/srt_tool.py):
 
-```powershell
-python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" extract-srt "<đường_dẫn_mkv>"
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<đường_dẫn_mkv>"
 ```
 
-  - **Quy tắc bắt buộc:** **CHỈ lấy track tiếng Anh thường (`eng`, dạng text, không `forced`), TUYỆT ĐỐI KHÔNG lấy bản `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu `.mkv` không có track `eng` thường, script sẽ báo lỗi kèm danh sách track và dừng — không tự fallback sang SDH; hãy báo lại cho người dùng.
-  - File `.srt` tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
+  - **Quy tắc cứng:** **CHỈ lấy track tiếng Anh thường (`eng`, text, không `forced`), TUYỆT ĐỐI KHÔNG lấy `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu không có track hợp lệ, script dừng với lỗi — không tự fallback sang SDH; báo lại người dùng. File tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
 
-- Sau đó chạy script [extract_frames.py](./scripts/extract_frames.py) — mặc định dùng chế độ lưới `--grid 4x4` (ghép 16 frame có gắn nhãn `#block` & timestamp vào 1 ảnh để nhanh hơn và tiết kiệm mạnh token; tự bỏ qua block nhạc/credit):
+- Trích xuất ảnh ngữ cảnh dạng lưới bằng [extract_frames.py](./scripts/extract_frames.py) (tự kiểm tra `ffmpeg`, chạy song song, tự bỏ qua block nhạc/credit, gắn nhãn `#block HH:MM:SS` lên từng ô):
 
-```powershell
-python ".agents\skills\mkv-srt-vi\scripts\extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3 --grid 4x4 --out-dir "./temp_frames"
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" 3 --grid 4x4 --out-dir "./temp_frames"
 ```
 
-*(Các cờ hữu ích khác: `--workers N` để chỉnh số tiến trình ffmpeg song song, `--width 640` nếu muốn ảnh lẻ không ghép lưới, `--start-block A --end-block B` với `step=1` để phóng cận đúng đoạn chuyển cảnh nhanh, `--keep-frames` để giữ lại frame lẻ, `--keep-non-dialogue` nếu không muốn bỏ qua block nhạc/credit.)*
-
-- Script kiểm tra `ffmpeg` trước khi chạy; nếu máy chưa cài, hiển thị rõ lệnh cài và dừng.
-- Luôn đặt đường dẫn trong dấu ngoặc kép để xử lý an toàn khoảng trắng và ký tự tiếng Việt.
-- Khi dùng `--grid 4x4`, ảnh được lưu dạng `./temp_frames/grid_XXXX_YYYY.jpg` (nhãn `#XXXX HH:MM:SS` gắn trực tiếp lên từng ô); khi không dùng `--grid`, ảnh lưu dạng `./temp_frames/frame_XXXX.jpg`.
-- Nếu cảnh chuyển nhanh, thoại cắt liên tục hoặc có nhiều nhân vật mới xuất hiện, chủ động giảm `step` xuống `1` hoặc `2` (kèm `--start-block` / `--end-block` để khỏi trích xuất lại cả tập).
+- Cảnh cắt nhanh hoặc nhiều nhân vật mới: giảm `step` xuống `1`–`2` kèm `--start-block` / `--end-block` để khỏi chạy lại cả tập. Luôn đặt đường dẫn trong dấu ngoặc kép. Chi tiết mọi cờ lệnh (`--workers`, `--width`, `--quality`, `--keep-frames`, `--no-label`, `--keep-non-dialogue`...) xem [references/cli.md](./references/cli.md).
 
 ### Bước 4: Xem ảnh ngữ cảnh theo số thứ tự block
 
-Mở và quan sát các ảnh lưới `temp_frames/grid_XXXX_YYYY.jpg` (hoặc `frame_XXXX.jpg` nếu không dùng `--grid`) tương ứng với các block thoại đang xử lý để xác định:
+Mở ảnh lưới `temp_frames/grid_XXXX_YYYY.jpg` (hoặc `frame_XXXX.jpg`) tương ứng với các block thoại để xác định:
+- Ai đang nói / nghe (tránh nhầm người nói ngoài khung hình).
+- Giới tính, tuổi ước lượng, trang phục/nghề nghiệp, vị thế xã hội.
+- Quan hệ/vai vế (cấp trên–cấp dưới, gia đình, bạn bè, người lạ, đối đầu).
+- Thái độ, biểu cảm và bối cảnh không gian.
 
-- Ai đang nói và ai đang nghe (tránh nhầm người nói ngoài khung hình).
-- Giới tính, độ tuổi ước lượng, trang phục/nghề nghiệp, vị thế xã hội.
-- Quan hệ/vai vế giữa các nhân vật (cấp trên–cấp dưới, gia đình, bạn bè, người lạ, đối đầu).
-- Thái độ, cảm xúc, biểu cảm khuôn mặt và bối cảnh không gian (trang trọng, đời thường, khẩn cấp, mỉa mai).
+Nếu ô rơi đúng lúc chuyển cảnh hoặc mờ/tối, kiểm tra ô lân cận hoặc trích lại đoạn đó với `step=1 --start-block <A> --end-block <B>`.
 
-Nếu một ô rơi đúng lúc chuyển cảnh hoặc bị mờ/tối, kiểm tra ô lân cận hoặc chạy lại Bước 3 với `step=1 --start-block <A> --end-block <B>`.
+### Bước 5: Lập / cập nhật file đặc tả và khóa cứng bảng xưng hô
 
-### Bước 5: Lập / cập nhật file đặc tả riêng và khóa cứng bảng xưng hô
-
-Trước khi dịch câu thoại đầu tiên, kết hợp file đặc tả hiện có (nếu có), dữ liệu quan hệ nhân vật vừa tra cứu, hình ảnh từ file `.mkv` và lời thoại `.srt` để **tạo mới hoặc cập nhật file đặc tả riêng** tại `specs/<tên_phim>.spec.md` (cùng workspace/thư mục phim), rồi **khóa cứng** bảng xưng hô cho tập đang dịch.
-
-File đặc tả riêng của mỗi bộ phim cần có:
-
+Kết hợp file đặc tả hiện có, dữ liệu quan hệ vừa tra cứu, ảnh `.mkv` và thoại `.srt` để **tạo hoặc cập nhật** `specs/<tên_phim>.spec.md` trước khi dịch câu đầu tiên. Nội dung gồm:
 - **Thông tin chung:** tên phim, thể loại, bối cảnh, sắc thái hội thoại.
-- **Bảng xưng hô đã khóa** (ghi rõ điều kiện chuyển đổi nếu có, ví dụ chỉ đổi cách xưng hô khi hai nhân vật thực sự thay đổi quan hệ trong cốt truyện):
+- **Bảng xưng hô đã khóa** (ghi rõ điều kiện chuyển đổi nếu có):
 
 | Nhân vật (mô tả từ hình ảnh) | Quan hệ / vai vế | Tự xưng | Gọi đối phương | Sắc thái / điều kiện chuyển đổi |
 | --- | --- | --- | --- | --- |
 | *(VD: Nam ~40 tuổi, mặc vest)* | *Đồng nghiệp / đối tác* | *tôi* | *cô* | *Giữ khoảng cách chuyên nghiệp* |
 
-- **Thuật ngữ, tên riêng & quy ước dịch riêng** của bộ phim (tên tổ chức, địa danh, thuật ngữ chuyên ngành, biệt danh, chơi chữ).
-- **Lịch sử cập nhật theo tập:** ghi rõ từ tập nào/block nào xuất hiện nhân vật mới hoặc mốc thay đổi quan hệ.
+- **Thuật ngữ, tên riêng & quy ước dịch riêng** của bộ phim.
+- **Lịch sử cập nhật theo tập:** ghi rõ từ tập/block nào có nhân vật mới hoặc đổi quan hệ.
 
-Quy tắc khóa:
-- Ưu tiên tuân thủ quy định xưng hô mà người dùng đã chốt trong file đặc tả của bộ phim đó.
-- Giữ nhất quán bảng xưng hô xuyên suốt file (chỉ cập nhật khi có **nhân vật mới** xuất hiện hoặc bối cảnh quan hệ thay đổi rõ ràng, và ghi rõ từ tập/block nào).
-- Không tự ý đổi đại từ xưng hô giữa các đoạn thoại nếu không có lý do ngữ cảnh từ hình ảnh/cốt truyện.
+Ưu tiên quy định xưng hô người dùng đã chốt; giữ nhất quán xuyên suốt file và không tự ý đổi đại từ khi không có lý do ngữ cảnh.
 
 ### Bước 6: Dịch theo quy tắc bắt buộc
 
-1. **Lọc bỏ lời bài hát, nhạc nền và credit phụ đề (không dịch):**
-   - Tự động xóa các block chỉ chứa lời bài hát hoặc ký hiệu âm nhạc (ví dụ: `<i>♪ Three things I pray ♪</i>`, `♪ ♪`, các dòng có ký hiệu `♪`). Không dịch những dòng này.
-   - Tự động xóa các block ghi nguồn/tài trợ tạo phụ đề (captioning credits), ví dụ: `Captioning sponsored by ...` (như `CBS`), `Captioned by ...` (như `Media Access Group at WGBH`, `access.wgbh.org`), `Subtitles by ...`. Không dịch những block này.
-   - Nếu một block vừa có lời thoại vừa có dòng nhạc (ví dụ: `- Sure.\n- <i>♪ Day by day ♪</i>`), chỉ xóa dòng nhạc (và bỏ dấu `- ` thừa nếu chỉ còn 1 câu thoại), giữ nguyên lời thoại và timestamp của block.
-   - Trong lúc xem ảnh và đối chiếu (Bước 3–5), vẫn giữ số thứ tự gốc để khớp với tên file `temp_frames/frame_XXXX.jpg`; chỉ xóa, ghép câu, chỉnh timeline và đánh lại số thứ tự khi lắp file `.vi.srt` đầu ra.
-2. **Gộp câu cắt vụn, tách block đa câu quá dài, chỉnh timeline và đánh lại số thứ tự:**
-   - **Tự động ghép** 2 (hoặc các) block ngắn liên tiếp bị cắt dở **cùng một câu** khi thỏa mãn: **cùng một người nói**, khoảng nghỉ giữa hai block ngắn (thường `≤ 0.6s`, không qua cảnh chuyển dài), và câu sau khi ghép gọn gàng, dễ đọc (`≤ 2` dòng, **`≤ 42` ký tự/dòng**, tổng thời lượng `≤ 6–7s`).
-   - **Tự động tách** block chứa **2 câu hoàn chỉnh trở lên** khi để chung bị quá dài (ví dụ tổng `> ~60–65` ký tự hoặc có dòng `> 42` ký tự): tách riêng từng câu thành các block độc lập ở ranh giới `.` / `?` / `!` để **câu nào ra câu đấy**, không nhồi nhét.
-   - **Tái cân bằng ranh giới câu giữa 2 block liền kề:** nếu block trước bị **cắt lửng giữa câu** (không có `.`/`?`/`!` kết thúc, hoặc kết thúc bằng `...`/`,`) còn block sau chứa **phần đuôi của câu trước dính liền với một câu mới**, hãy **kéo phần đuôi đó lên ghép vào block trước** để mỗi block trọn vẹn đúng 1 câu hoàn chỉnh (không để câu 1 rớt mảnh sang block câu 2).
-   - **Điều chỉnh timeline khi ghép hoặc tách:**
-     - Khi **ghép**: lấy `start_time` của block đầu và `end_time` của block cuối.
-     - Khi **tách hoặc dời ranh giới câu**: chia thời lượng theo **khoảng lặng âm thanh thực tế** (nếu kiểm tra được từ `.mkv`, ví dụ `ffmpeg silencedetect`) hoặc chia tỷ lệ theo độ dài ký tự từng câu (chừa khe hở nhỏ ~`50–150ms` giữa hai block để không chồng lấn). Luôn đảm bảo `start < end` và không chồng lấn timestamp với block liền kề.
-   - **Không ghép** lời thoại của hai nhân vật khác nhau; không tách vụn một câu đơn đang vừa vặn; không bỏ sót nội dung thoại.
-   - Giữ nguyên timestamp của các block không ghép/tách và giữ dòng trống ngăn cách giữa các block.
-   - Sau khi xóa block nhạc/credit, ghép câu và/hoặc tách block quá dài: **đánh lại số thứ tự toàn bộ các block còn lại liên tục từ `1` đến `N`** (không để hổng số). *(Nếu không xóa, ghép hay tách block nào thì giữ nguyên số thứ tự gốc.)*
-   - *Ví dụ ghép câu cùng người nói (khoảng nghỉ `0.17s`):*
-     - Trước: `12 (00:01:02,100 --> 00:01:04,200)` `"Tôi định ký hợp đồng,\nnhưng sếp bảo"` + `13 (00:01:04,370 --> 00:01:05,900)` `"chờ đến thứ Hai."`
-     - Sau: `12 (00:01:02,100 --> 00:01:05,900)` `"Tôi định ký hợp đồng, nhưng sếp bảo chờ đến thứ Hai."` (chia 2 dòng cân đối `≤ 42` ký tự/dòng).
-   - *Ví dụ tách block đa câu quá dài:*
-     - Trước: `80 (00:05:10,000 --> 00:05:14,200)` `"Họ đang truy lùng tôi,\ntôi cần ai đó ngay lúc này. Tôi cần luật sư."`
-     - Sau: `80 (00:05:10,000 --> 00:05:12,600)` `"Họ đang truy lùng tôi,\ntôi cần ai đó ngay lúc này."` + `81 (00:05:12,750 --> 00:05:14,200)` `"Tôi cần luật sư."`
-   - *Ví dụ dời mảnh câu bị cắt lệch sang đúng block câu:*
-     - Trước: `40 (00:02:10,000 --> 00:02:11,500)` `"Có thể lấy giúp tôi cái..."` + `41 (00:02:11,700 --> 00:02:15,500)` `"túi hồ sơ kia không? Trễ họp mất rồi."`
-     - Sau: `40 (00:02:10,000 --> 00:02:13,100)` `"Có thể lấy giúp tôi cái\ntúi hồ sơ kia không?"` + `41 (00:02:13,250 --> 00:02:15,500)` `"Trễ họp mất rồi."`
-3. **Văn phong phụ đề (ngắn gọn nhưng đủ ý, câu nào ra câu đấy):**
-   - Dịch **ngắn gọn, súc tích nhưng vẫn đầy đủ nội dung**, tự nhiên như lời nói thực tế; có thể lược từ đệm thừa không mang sắc thái quan trọng nhưng không làm rơi ý chính.
-   - Bám sát sắc thái, cảm xúc và vai vế từ hình ảnh; tránh dịch word-by-word hoặc giữ cấu trúc câu tiếng Anh cứng nhắc.
-   - **Tránh ngắt dòng thừa & giới hạn độ dài dòng:** nếu câu vừa trên `1` dòng (**`≤ 42` ký tự**) thì **để gọn trên 1 dòng duy nhất**, không ngắt đôi vô lý (như `Tôi đã bảo anh\nđừng gọi nữa.`). Chỉ xuống dòng khi dài hơn `42` ký tự, tối đa `2` dòng cân đối (`≤ 42` ký tự/dòng) và ngắt đúng ranh giới cụm nghĩa/mệnh đề.
-4. **Tên riêng và thuật ngữ:**
-   - Giữ nguyên tên riêng, địa danh, mật danh hoặc thuật ngữ đặc thù nếu không có bản dịch tiếng Việt phổ biến.
-5. **Chia batch với file dài (`> 100` block):**
-   - Chia thành từng batch **100 block/lần** (không dịch quá 100 block trong một lượt/batch), kèm đúng các ảnh lưới `grid_*.jpg` (hoặc `frame_XXXX.jpg`) thuộc phạm vi block của batch đó.
-   - Trước mỗi batch mới, luôn mang theo **bảng xưng hô đã khóa** và **tóm tắt ngắn ngữ cảnh batch trước** (ai đang ở đâu, chuyện gì đang diễn ra, trạng thái cảm xúc hiện tại) để đảm bảo mạch thoại liền mạch.
+1. **Lọc bỏ nhạc nền và credit phụ đề (không dịch):**
+   - Xóa block nhạc thuần (`<i>♪ Three things I pray ♪</i>`, `♪ ♪`, các dòng có `♪`) và credit phụ đề (`Captioning sponsored by ...`, `Captioned by ...`, `Media Access Group at WGBH`, `access.wgbh.org`, `Subtitles by ...`).
+   - Block hỗn hợp thoại + nhạc (VD `- Sure.\n- <i>♪ Day by day ♪</i>`): chỉ xóa dòng nhạc và bỏ `- ` thừa nếu còn 1 câu thoại.
+   - Giữ số thứ tự gốc trong lúc đối chiếu ảnh; chỉ xóa, ghép, tách và đánh số lại khi xuất `.vi.srt`.
+2. **Ghép câu cắt vụn, tách block đa câu quá dài, chỉnh timeline và đánh số `1..N`:**
+   - **Ghép:** 2+ block ngắn liền kề bị cắt dở cùng câu, **cùng người nói**, khoảng nghỉ ngắn (`≤ 0.6s`), sau ghép `≤ 2` dòng, `≤ 42` ký tự/dòng, tổng `≤ 6–7s` → lấy `start` block đầu, `end` block cuối.
+   - **Tách:** block chứa `≥ 2` câu hoàn chỉnh quá dài (`> ~60–65` ký tự hoặc có dòng `> 42` ký tự) → tách ở ranh giới `.` / `?` / `!`.
+   - **Tái cân bằng:** block trước cắt lửng (chưa kết thúc câu / `...` / `,`) còn block sau dính đuôi câu trước + câu mới → kéo phần đuôi lên block trước để mỗi block trọn 1 câu.
+   - **Timeline khi tách/dời:** dùng khoảng lặng âm thanh thật (`srt_tool.py silences`) hoặc chia tỷ lệ ký tự, chừa khe hở ~`50–150ms`, đảm bảo `start < end` và không chồng lấn.
+   - Không ghép lời 2 nhân vật khác nhau; giữ dòng trống ngăn cách; sau khi xóa/ghép/tách phải **đánh lại số thứ tự liên tục `1..N`**.
+   - *Ví dụ ghép (`0.17s`):* `12 (01:02,100-->01:04,200)` `"Tôi định ký hợp đồng,\nnhưng sếp bảo"` + `13 (01:04,370-->01:05,900)` `"chờ đến thứ Hai."` → `12 (01:02,100-->01:05,900)` `"Tôi định ký hợp đồng, nhưng sếp bảo chờ đến thứ Hai."` (2 dòng `≤ 42`).
+   - *Ví dụ tách:* `80 (05:10,000-->05:14,200)` `"Họ đang truy lùng tôi,\ntôi cần ai đó ngay lúc này. Tôi cần luật sư."` → `80 (05:10,000-->05:12,600)` `"Họ đang truy lùng tôi,\ntôi cần ai đó ngay lúc này."` + `81 (05:12,750-->05:14,200)` `"Tôi cần luật sư."`
+   - *Ví dụ tái cân bằng:* `40 (02:10,000-->02:11,500)` `"Có thể lấy giúp tôi cái..."` + `41 (02:11,700-->02:15,500)` `"túi hồ sơ kia không? Trễ họp mất rồi."` → `40 (02:10,000-->02:13,100)` `"Có thể lấy giúp tôi cái\ntúi hồ sơ kia không?"` + `41 (02:13,250-->02:15,500)` `"Trễ họp mất rồi."`
+3. **Văn phong phụ đề:** ngắn gọn, đủ ý, tự nhiên như lời nói thực tế; tránh word-by-word. Câu vừa `1` dòng (**`≤ 42` ký tự hiển thị**) thì **để gọn 1 dòng**; dài hơn `42` ký tự mới xuống dòng cân đối (tối đa `2` dòng, ngắt đúng cụm nghĩa).
+4. **Tên riêng & thuật ngữ:** giữ nguyên tên riêng, địa danh, mật danh, thuật ngữ đặc thù chưa có bản dịch Việt phổ biến.
+5. **Chia batch (`> 100` block):** dịch tối đa **100 block/batch** kèm đúng ảnh `grid_*.jpg` (hoặc `frame_XXXX.jpg`) thuộc phạm vi batch đó; luôn mang theo **bảng xưng hô đã khóa** và **tóm tắt ngắn batch trước**.
 
 ### Bước 7: Lưu file, kiểm tra đối chiếu và dọn dẹp
 
-Dùng script nội bộ [srt_tool.py](./scripts/srt_tool.py) (chỉ nằm trong `.agents\skills\mkv-srt-vi\scripts\`) để tự động hóa các thao tác lọc/định dạng/kiểm tra thay vì viết lệnh tạm:
+Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [references/cli.md](./references/cli.md)):
 
-- Tách track phụ đề tiếng Anh thường từ `.mkv` (tuyệt đối không lấy SDH): `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" extract-srt "<đường_dẫn_mkv>"` (thêm `--list` để chỉ xem danh sách track)
-- Quét trước khi ghép/tách/cân dòng: `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" inspect "<đường_dẫn_srt>"`
-- Dò khoảng lặng âm thanh thật khi tách/dời ranh giới câu: `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" silences "<đường_dẫn_mkv>" <start_ts> <end_ts>`
-- Ghép JSON bản dịch đúng timestamp gốc (kèm lọc nhạc/credit và ngắt dòng): `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" --auto-clean --auto-wrap`
-- Lọc nhạc/credit + đánh số `1..N` riêng: `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" clean "<srt>" --in-place`
-- Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài: `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" wrap "<srt>" --in-place`
-- Kiểm tra cuối bắt buộc: `python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" audit "<out_vi_srt>" --orig "<eng_srt>"`
+| Lệnh con | Công dụng chính |
+| --- | --- |
+| `extract-srt` | Tách track tiếng Anh thường từ `.mkv` (`--list` để xem track; từ chối SDH/forced) |
+| `inspect` | Quét nhạc/credit, cặp câu cắt vụn, lệch ranh giới câu và dòng `> 42` ký tự |
+| `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` khi tách/dời ranh giới câu |
+| `build` | Ghép JSON bản dịch đúng timestamp gốc (`--auto-clean --auto-wrap`) |
+| `clean` | Lọc nhạc/credit, tách dòng nhạc trộn và đánh số `1..N` |
+| `wrap` | Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài |
+| `audit` | Kiểm tra bắt buộc cuối cùng (chạy kèm `--orig "<eng_srt>"`) |
 
-1. Lưu bản dịch ra file `<tên_gốc>.vi.srt` (UTF-8, CRLF) **cùng thư mục với file `.srt` gốc** (ví dụ: `movie.en.srt` → `movie.en.vi.srt` hoặc `movie.srt` → `movie.vi.srt`).
-2. Kiểm tra lại bằng `srt_tool.py audit`: số thứ tự chạy liên tục từ `1` đến `N`; mọi timeline hợp lệ (`start < end`), tăng dần và không chồng lấn; timestamp block giữ nguyên khớp file gốc, block đã ghép có `start` = block đầu và `end` = block cuối, block đã tách bám sát khoảng lặng/tỷ lệ câu; không còn sót dòng nhạc/ký hiệu `♪` hay block credit phụ đề (`Captioning sponsored by`, `Captioned by`...); mọi dòng `≤ 42` ký tự và không ngắt dòng thừa với câu ngắn; không còn dòng tiếng Anh bị bỏ sót ngoài tên riêng/mật danh/thuật ngữ đã chủ đích giữ nguyên.
-3. Đảm bảo `specs/<tên_phim>.spec.md` đã được lưu/cập nhật đầy đủ nếu tập vừa dịch có nhân vật mới hoặc mốc thay đổi quan hệ.
-4. Xóa thư mục tạm `temp_frames/` sau khi đã lưu và xác nhận file `.vi.srt` hoàn chỉnh.
+1. Lưu `<tên_gốc>.vi.srt` (UTF-8, CRLF, không BOM) **cùng thư mục với file `.srt` gốc**.
+2. Chạy kiểm tra bắt buộc:
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" --orig "<eng_srt>"
+```
+
+   Xác nhận: số thứ tự `1..N`, `start < end` không chồng lấn, không sót `♪`/credit, thẻ `<i>` cân đối, mọi dòng `≤ 42` ký tự, không ngắt dòng thừa, không sót câu tiếng Anh ngoài tên riêng/thuật ngữ chủ đích.
+3. Cập nhật `specs/<tên_phim>.spec.md` nếu có nhân vật mới hoặc mốc đổi quan hệ.
+4. Xóa thư mục tạm `temp_frames/` sau khi đã xác nhận file `.vi.srt` hoàn chỉnh.

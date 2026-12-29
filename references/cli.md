@@ -1,0 +1,142 @@
+# Tài liệu CLI — `mkv-srt-vi`
+
+Cả hai script trong `scripts/` chỉ dùng **thư viện chuẩn Python 3.10+** (không cần `pip install`), kết hợp `ffmpeg` và `ffprobe` có sẵn trong `PATH`.
+
+## Cài đặt `ffmpeg` & `ffprobe`
+
+- **Windows (winget):** `winget install Gyan.FFmpeg` (hoặc `choco install ffmpeg` / `scoop install ffmpeg`)
+- **macOS (Homebrew):** `brew install ffmpeg`
+- **Ubuntu / Debian:** `sudo apt update && sudo apt install -y ffmpeg`
+
+Luôn đặt đường dẫn file trong dấu ngoặc kép (`"..."`) để xử lý an toàn khoảng trắng và ký tự tiếng Việt. Dấu gạch chéo xuôi (`/`) chạy tốt trên cả PowerShell, bash, macOS và Linux.
+
+---
+
+## 1. `scripts/extract_frames.py`
+
+Trích xuất ảnh JPEG ngữ cảnh từ `.mkv` theo mốc bắt đầu của các block trong `.srt`. Mặc định chạy `ffmpeg` song song, tự bỏ qua block nhạc thuần (`♪`) và credit phụ đề, đồng thời xóa ảnh `frame_*.jpg` / `grid_*.jpg` cũ trong thư mục đầu ra trước khi ghi mới.
+
+### Cú pháp
+
+```text
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_path> [step] [flags]
+```
+
+### Tham số & cờ
+
+| Tham số / Cờ | Mặc định | Ý nghĩa |
+| --- | --- | --- |
+| `mkv_path` | *(bắt buộc)* | Đường dẫn file video `.mkv` |
+| `srt_path` | *(bắt buộc)* | Đường dẫn file phụ đề `.srt` tiếng Anh |
+| `step` | `3` | Bước nhảy block thoại (`>= 1`). Giảm xuống `1` hoặc `2` cho cảnh cắt nhanh |
+| `--out-dir DIR` | `./temp_frames` | Thư mục lưu ảnh đầu ra |
+| `--workers N` | `max(1, min(4, cpu_count))` | Số tiến trình `ffmpeg` chạy song song (`>= 1`) |
+| `--width PX` | `640` (`320` nếu có `--grid`) | Chiều rộng mỗi ảnh hoặc mỗi ô lưới |
+| `--quality 2-31` | `5` | Chất lượng JPEG (`-q:v`, nhỏ hơn = nét hơn). Ảnh lưới dùng `min(quality, 4)` |
+| `--grid COLSxROWS` | *(tắt)* | Ghép ảnh thành contact sheet (`grid_XXXX_YYYY.jpg`, tối đa 36 ô/lưới) có nhãn `#block HH:MM:SS` |
+| `--no-label` | *(tắt)* | Không vẽ nhãn `#block HH:MM:SS` lên từng ô ảnh lưới |
+| `--keep-frames` | *(tắt)* | Giữ lại các file `frame_XXXX.jpg` lẻ sau khi ghép `--grid` thành công |
+| `--start-block N` | *(từ đầu)* | Chỉ trích xuất từ số block `N` trở đi |
+| `--end-block N` | *(đến cuối)* | Chỉ trích xuất đến số block `N` (`>= --start-block`) |
+| `--keep-non-dialogue` | *(tắt)* | Không tự động bỏ qua block nhạc thuần (`♪`) và credit phụ đề |
+
+### Đặt tên file & mã thoát
+
+- Chế độ lưới (`--grid 4x4`): lưu `grid_XXXX_YYYY.jpg` (tự xóa tile lẻ nếu ghép toàn bộ thành công và không đặt `--keep-frames`).
+- Chế độ ảnh lẻ (không có `--grid`): lưu `frame_XXXX.jpg`.
+- Mã thoát: `0` khi tạo được ít nhất 1 ảnh (hoặc 1 lưới); `1` khi thiếu `ffmpeg`, thiếu file đầu vào, không còn block sau lọc, hoặc toàn bộ frame/lưới lỗi.
+- Nếu không tìm thấy font hệ thống cho nhãn `drawtext`, script in cảnh báo và vẫn tạo ảnh lưới không có nhãn.
+
+### Ví dụ
+
+```bash
+# Chế độ khuyến nghị: lưới 4x4, step=3, chạy song song, tự bỏ nhạc/credit
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" 3 --grid 4x4 --out-dir "./temp_frames"
+
+# Phóng cận đúng 1 đoạn chuyển cảnh nhanh (không cần trích xuất lại cả tập)
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" 1 --start-block 100 --end-block 140 --out-dir "./temp_frames"
+
+# Ảnh lẻ kích thước 640px, tùy chỉnh số worker
+python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.eng.srt" 2 --width 640 --workers 4 --out-dir "./temp_frames"
+```
+
+---
+
+## 2. `scripts/srt_tool.py`
+
+Bộ công cụ tách, quét, dò khoảng lặng, lắp ghép, lọc, ngắt dòng và kiểm tra file `.srt`.
+
+### `extract-srt` — Tách track tiếng Anh thường (tuyệt đối từ chối SDH/forced)
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<mkv>" [--list] [--out "<out.srt>"]
+```
+
+- `--list`: chỉ liệt kê toàn bộ track phụ đề trong `.mkv` (không tách file).
+- `--out`: đường dẫn file đầu ra (mặc định: `<tên_mkv>.eng.srt` cạnh file video).
+- **Quy tắc lọc cứng:** chỉ nhận codec dạng text (`subrip`, `srt`, `ass`, `ssa`, `webvtt`, `mov_text`, `text`), ngôn ngữ thuộc `eng`/`en`/`en-us`/`en-gb`, không đặt cờ `hearing_impaired=1` hay `forced=1`, và `title` không khớp `sdh|cc|hi|hearing_impaired|captioned|deaf|forced|commentary`.
+- Thứ tự ưu tiên giữa các track hợp lệ: `subrip`/`srt` → `default=1` → `stream index` nhỏ nhất.
+- Mã thoát: `1` (không tạo file) nếu không có track tiếng Anh thường nào — **không bao giờ fallback sang SDH**.
+
+### `inspect` — Quét trước khi dịch / ghép / tách
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" inspect "<srt>" [--max-line 42] [--max-gap 600] [--max-dur 7000]
+```
+
+Báo cáo: BOM/LF đơn, block nhạc thuần (`♪`), nhạc trộn thoại, credit phụ đề, dòng `> max-line`, câu ngắn `<= max-line` bị ngắt dòng, cặp nghi ngờ ghép câu (cùng người nói, khoảng nghỉ `<= max-gap` ms, tổng thời lượng `<= max-dur` ms), và cặp nghi ngờ lệch ranh giới câu.
+
+### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "<mkv>" <start_ts> <end_ts> [--noise -28] [--min-dur 0.10]
+```
+
+Ví dụ:
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" silences "video.mkv" 00:42:00,500 00:42:05,500 --noise -26 --min-dur 0.12
+```
+
+In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo mốc thời gian tuyệt đối trong video.
+
+### `build` — Lắp bản dịch JSON đúng timestamp gốc
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42]
+```
+
+- Định dạng `<translations.json>`: object JSON ánh xạ số block gốc → chuỗi bản dịch (ví dụ `{"1": "Xin chào.", "2": null}` — giá trị `null` hoặc chuỗi rỗng sẽ bị bỏ qua).
+- `--auto-clean`: kiểm tra credit phụ đề và nhạc thuần trên **block tiếng Anh gốc trước khi tra JSON** (nên vẫn lọc sạch dù bản dịch đã dịch dòng credit sang tiếng Việt hoặc bỏ sót key), sau đó chạy lại `clean_blocks` trên đầu ra tiếng Việt để loại bỏ cả dòng nhạc/credit còn sót và bóc tiền tố `- ` thừa.
+- `--auto-wrap`: gộp câu ngắn `<= max-line` ký tự về 1 dòng và cân lại các dòng dài tối đa 2 dòng (bỏ qua thẻ `<i>`/`</i>` khi tính độ dài hiển thị, giữ nguyên block nhiều người nói).
+- Ghi UTF-8 (không BOM, CRLF) và đánh lại số thứ tự `1..N`. Trả mã `1` nếu thiếu key dịch cho bất kỳ block thoại nào.
+
+### `clean` — Lọc nhạc/credit và đánh số `1..N`
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" clean "<srt>" (--in-place | --out "<out.srt>")
+```
+
+Mặc định (nếu không truyền `--in-place` hay `--out`) lưu ra `<stem>.clean.srt`.
+
+### `wrap` — Chuẩn hóa độ dài dòng
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 42] (--in-place | --out "<out.srt>")
+```
+
+Mặc định lưu ra `<stem>.wrap.srt`. Không phá dòng của block nhiều người nói (`>= 2` dòng bắt đầu bằng `- `) và không động vào thẻ `<i>` nội dòng phức tạp.
+
+### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--max-line 42] [--orig "<eng_srt>"]
+```
+
+- **Lỗi `[FAIL]` (mã thoát `1`):**
+  - Số thứ tự không liên tục `1..N`.
+  - `start >= end` hoặc chồng lấn `start < prev_end`.
+  - Lệch số lượng thẻ `<i>` và `</i>`.
+  - Còn sót ký hiệu `♪` hoặc credit phụ đề (`Captioning sponsored by`, `Captioned by`, `Media Access Group`, `wgbh.org`, `Subtitles by`).
+  - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
+- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, hoặc mốc đầu/cuối lệch so với `--orig` sau khi lọc nhạc/credit.

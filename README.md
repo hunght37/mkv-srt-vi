@@ -1,5 +1,7 @@
 # mkv-srt-vi
 
+[![CI](https://github.com/hunght37/mkv-srt-vi/actions/workflows/ci.yml/badge.svg)](https://github.com/hunght37/mkv-srt-vi/actions/workflows/ci.yml)
+
 Skill dịch phụ đề `.srt` tiếng Anh sang tiếng Việt tự nhiên kết hợp **ngữ cảnh hình ảnh trích xuất từ file `.mkv`** (không dùng Whisper, không phiên âm audio).
 
 ## Tính năng chính
@@ -24,10 +26,15 @@ Skill dịch phụ đề `.srt` tiếng Anh sang tiếng Việt tự nhiên kế
 
 ```text
 mkv-srt-vi/
-├── SKILL.md                    # Quy trình 7 bước và toàn bộ quy tắc dịch
+├── SKILL.md                    # Quy trình 7 bước và các quy tắc bắt buộc (bản gọn)
+├── references/
+│   └── cli.md                  # Tài liệu đầy đủ cờ lệnh & ví dụ CLI
 ├── scripts/
 │   ├── extract_frames.py       # Chụp ảnh JPEG ngữ cảnh từ .mkv theo .srt
 │   └── srt_tool.py             # extract-srt, inspect, silences, build, clean, wrap, audit
+├── tests/
+│   └── test_mkv_srt_vi.py      # Kiểm thử tự động (unittest, không cần pip)
+├── .github/workflows/ci.yml    # GitHub Actions CI (Python 3.11/3.12 + ffmpeg)
 ├── README.md
 └── .gitignore
 ```
@@ -73,3 +80,13 @@ python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" build "video.eng.srt" "tr
 # 7. Kiểm tra bắt buộc file .vi.srt đầu ra
 python ".agents\skills\mkv-srt-vi\scripts\srt_tool.py" audit "video.vi.srt" --orig "video.eng.srt"
 ```
+
+Xem đầy đủ toàn bộ tham số, cờ và mã thoát tại [references/cli.md](./references/cli.md).
+
+## Chạy kiểm thử tự động
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+Bộ test dùng `unittest` chuẩn của Python (tự bỏ qua các bài kiểm thử cần `ffmpeg`/`ffprobe` thật nếu máy chưa cài).
