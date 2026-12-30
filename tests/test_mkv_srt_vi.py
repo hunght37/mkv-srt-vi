@@ -946,5 +946,231 @@ class MuxViAndCleanupTests(unittest.TestCase):
             self.assertEqual(vie_out[0]["properties"].get("track_name"), "Tiếng Việt")
 
 
+class SyncProtectionTests(unittest.TestCase):
+    def test_extract_srt_warns_on_nonzero_start_time(self):
+        streams = [
+            {
+                "index": 2,
+                "codec_name": "subrip",
+                "start_time": "0.500000",
+                "tags": {"language": "eng", "title": "English"},
+                "disposition": {"default": 1, "forced": 0, "hearing_impaired": 0},
+            }
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            mkv = Path(tmp) / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            out = Path(tmp) / "ep.eng.srt"
+            args = argparse.Namespace(mkv=str(mkv), out=str(out), list=False)
+            stderr = io.StringIO()
+
+            def fake_run(cmd, **_kwargs):
+                Path(cmd[-1]).write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8", newline="")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with (
+                mock.patch.object(srt_tool, "probe_subtitle_streams", return_value=streams),
+                mock.patch.object(srt_tool.shutil, "which", return_value="ffmpeg"),
+                mock.patch.object(srt_tool.subprocess, "run", side_effect=fake_run),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(stderr),
+            ):
+                rc = srt_tool.cmd_extract_srt(args)
+            self.assertEqual(rc, 0)
+            self.assertIn("start_time=0.500000s", stderr.getvalue())
+
+    def test_build_sync_guards_block_skips_overflow_and_warn_long_gap(self):
+        eng_srt = (
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\nOne\r\n\r\n"
+            "2\r\n00:00:02,200 --> 00:00:03,000\r\n<i>♪ Music ♪</i>\r\n\r\n"
+            "3\r\n00:00:05,000 --> 00:00:06,000\r\nThree.\r\n\r\n"
+            "4\r\n00:00:06,100 --> 00:00:07,000\r\nFour.\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            out = d / "ep.vi.srt"
+            eng.write_text(eng_srt, encoding="utf-8", newline="")
+
+            # Skip dialogue block 3 -> fail
+            skip_json = d / "skip.json"
+            skip_json.write_text(json.dumps({
+                "translations": {"2": "", "3": "Ba."},
+                "merge": [{"blocks": [1, 4], "text": "Gộp lỗi."}],
+            }), encoding="utf-8")
+            r_skip = run_cli(SRT_TOOL_PATH, "build", str(eng), str(skip_json), str(out), "--auto-clean")
+            self.assertEqual(r_skip.returncode, 1)
+            self.assertIn("nhảy qua block thoại 3", r_skip.stderr)
+
+            # Skip pure music block 2 -> allowed, and warns gap > 1500ms (2000->5000 = 3000ms)
+            music_skip_json = d / "music_skip.json"
+            music_skip_json.write_text(json.dumps({
+                "translations": {"4": "Bốn."},
+                "merge": [{"blocks": [1, 3], "text": "Một và ba."}],
+            }), encoding="utf-8")
+            r_ok = run_cli(SRT_TOOL_PATH, "build", str(eng), str(music_skip_json), str(out), "--auto-clean")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+            self.assertIn("3000ms", r_ok.stderr)
+
+            # Explicit times overflowing parent window -> fail
+            overflow_json = d / "overflow.json"
+            overflow_json.write_text(json.dumps({
+                "translations": {"1": "Một.", "4": "Bốn."},
+                "split": [{
+                    "block": 3,
+                    "parts": ["Ba A.", "Ba B."],
+                    "times": [["00:00:05,000", "00:00:05,800"], ["00:00:05,900", "00:00:06,500"]],
+                }],
+            }), encoding="utf-8")
+            r_ov = run_cli(SRT_TOOL_PATH, "build", str(eng), str(overflow_json), str(out), "--auto-clean")
+            self.assertEqual(r_ov.returncode, 1)
+            self.assertIn("vượt ngoài biên", r_ov.stderr)
+
+            # Explicit times overlapping next block with --allow-time-overflow -> still rejected!
+            r_ov2 = run_cli(
+                SRT_TOOL_PATH, "build", str(eng), str(overflow_json), str(out),
+                "--auto-clean", "--allow-time-overflow",
+            )
+            self.assertEqual(r_ov2.returncode, 1)
+            self.assertIn("chồng lấn", r_ov2.stderr)
+
+    def test_shift_offset_fps_and_clamp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            src = d / "ext.srt"
+            dst = d / "shifted.srt"
+            src.write_text(
+                "1\r\n00:00:00,500 --> 00:00:02,000\r\nEarly.\r\n\r\n"
+                "2\r\n00:00:40,000 --> 00:00:42,000\r\nLater.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            r = run_cli(
+                SRT_TOOL_PATH, "shift", str(src),
+                "--from-fps", "25", "--to-fps", "24",
+                "--offset-ms", "-1000", "--out", str(dst),
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            blocks, _, _ = srt_tool.read_srt(dst)
+            self.assertEqual(blocks[0].start_ms, 0)
+            self.assertEqual(blocks[0].end_ms, 1562)
+            self.assertEqual(blocks[1].start_ms, round(40000 * 25 / 24) - 1000)
+
+    def test_audit_detects_mid_episode_shift_drift_drop_and_duration_overflow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            en_lines = []
+            vi_shift_lines = []
+            vi_drift_lines = []
+            for i in range(24):
+                s = 1000 + i * 5000
+                e = s + 2000
+                en_lines.append(f"{i+1}\r\n{srt_tool.fmt_ms(s)} --> {srt_tool.fmt_ms(e)}\r\nLine {i+1}.\r\n")
+                # Same first and last block, but middle blocks shifted +2200ms (0 overlap, unambiguous nearest EN block!)
+                off = 0 if i in (0, 23) else 2200
+                vi_shift_lines.append(f"{i+1}\r\n{srt_tool.fmt_ms(s + off)} --> {srt_tool.fmt_ms(e + off)}\r\nCâu {i+1}.\r\n")
+                # Progressive drift: 0ms at start up to +920ms at end
+                dr = i * 40
+                vi_drift_lines.append(f"{i+1}\r\n{srt_tool.fmt_ms(s + dr)} --> {srt_tool.fmt_ms(e + dr)}\r\nCâu {i+1}.\r\n")
+
+            en = d / "ep.eng.srt"
+            vi_shift = d / "shift.vi.srt"
+            vi_drift = d / "drift.vi.srt"
+            en.write_text("\r\n".join(en_lines) + "\r\n", encoding="utf-8", newline="")
+            vi_shift.write_text("\r\n".join(vi_shift_lines) + "\r\n", encoding="utf-8", newline="")
+            vi_drift.write_text("\r\n".join(vi_drift_lines) + "\r\n", encoding="utf-8", newline="")
+
+            r_shift = run_cli(SRT_TOOL_PATH, "audit", str(vi_shift), "--orig", str(en), "--strict-sync")
+            self.assertEqual(r_shift.returncode, 1, r_shift.stdout)
+            self.assertIn("22 block gốc không có sub Việt", r_shift.stdout)
+            self.assertIn("22 block Việt không trùng", r_shift.stdout)
+            self.assertIn("+2200ms", r_shift.stdout)
+
+            r_drift = run_cli(SRT_TOOL_PATH, "audit", str(vi_drift), "--orig", str(en), "--strict-sync")
+            self.assertEqual(r_drift.returncode, 1, r_drift.stdout)
+            self.assertIn("Nghi trôi dần timeline", r_drift.stdout)
+
+            # Duration overflow check via mocked ffprobe info
+            mkv = d / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            args = argparse.Namespace(vi_srt=str(vi_shift), max_line=42, orig=None, mkv=str(mkv), strict_sync=False)
+            stdout = io.StringIO()
+            with (
+                mock.patch.object(srt_tool, "probe_stream_sync_offsets", return_value=(60_000, 0, 0)),
+                redirect_stdout(stdout),
+            ):
+                rc = srt_tool.cmd_audit(args)
+            self.assertEqual(rc, 1)
+            self.assertIn("Sub cuối vượt quá độ dài video", stdout.getvalue())
+
+    def test_sync_check_detects_ok_shifted_and_drifting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mkv = d / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            srt = d / "ep.srt"
+            # 6 dialogue blocks spaced across 0..600s
+            starts = [10_000, 120_000, 240_000, 360_000, 480_000, 580_000]
+            srt.write_text(
+                "\r\n".join(
+                    f"{i+1}\r\n{srt_tool.fmt_ms(s)} --> {srt_tool.fmt_ms(s + 3000)}\r\nTalk {i+1}.\r\n"
+                    for i, s in enumerate(starts)
+                ) + "\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+
+            def run_sc(speech_windows_fn):
+                stdout = io.StringIO()
+                args = argparse.Namespace(
+                    mkv=str(mkv), srt=str(srt), samples=6, window_sec=20,
+                    max_offset=2500, step_ms=100, noise=-28, min_dur=0.1,
+                    workers=1, json=True,
+                )
+
+                def fake_silences(_ff, _m, ws, we, _n, _d):
+                    # Convert target speech ranges inside [ws, we] into complement silences
+                    sp = sorted(
+                        (max(ws, a), min(we, b))
+                        for a, b in speech_windows_fn()
+                        if min(we, b) > max(ws, a)
+                    )
+                    sil = []
+                    cur = ws
+                    for a, b in sp:
+                        if a > cur:
+                            sil.append((cur, a, (a - cur) / 1000.0))
+                        cur = max(cur, b)
+                    if cur < we:
+                        sil.append((cur, we, (we - cur) / 1000.0))
+                    return sil
+
+                with (
+                    mock.patch.object(srt_tool.shutil, "which", return_value="ffmpeg"),
+                    mock.patch.object(srt_tool, "probe_stream_sync_offsets", return_value=(620_000, 0, 0)),
+                    mock.patch.object(srt_tool, "detect_silences", side_effect=fake_silences),
+                    redirect_stdout(stdout),
+                ):
+                    rc = srt_tool.cmd_sync_check(args)
+                return rc, json.loads(stdout.getvalue())
+
+            rc_ok, data_ok = run_sc(lambda: [(s, s + 3000) for s in starts])
+            self.assertEqual(rc_ok, 0)
+            self.assertEqual(data_ok["verdict"], "OK")
+            self.assertEqual(data_ok["best_offset_ms"], 0)
+
+            rc_sh, data_sh = run_sc(lambda: [(s + 1500, s + 4500) for s in starts])
+            self.assertEqual(rc_sh, 1)
+            self.assertEqual(data_sh["verdict"], "SHIFTED")
+            self.assertEqual(data_sh["best_offset_ms"], 1500)
+
+            # First half audio -1000ms, second half audio +1000ms -> drifting
+            rc_dr, data_dr = run_sc(
+                lambda: [(s + (-1000 if i < 3 else 1000), s + 3000 + (-1000 if i < 3 else 1000)) for i, s in enumerate(starts)]
+            )
+            self.assertEqual(rc_dr, 1)
+            self.assertEqual(data_dr["verdict"], "DRIFTING")
+
+
 if __name__ == "__main__":
     unittest.main()

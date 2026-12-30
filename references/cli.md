@@ -85,6 +85,7 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<mkv>" [--li
 - `--out`: đường dẫn file đầu ra (mặc định: `<tên_mkv>.eng.srt` cạnh file video).
 - **Quy tắc lọc cứng:** chỉ nhận codec dạng text (`subrip`, `srt`, `ass`, `ssa`, `webvtt`, `mov_text`, `text`), ngôn ngữ thuộc `eng`/`en`/`en-us`/`en-gb`, không đặt cờ `hearing_impaired=1` hay `forced=1`, và `title` không khớp `sdh|cc|hi|hearing_impaired|captioned|deaf|forced|commentary`.
 - Thứ tự ưu tiên giữa các track hợp lệ: `subrip`/`srt` → `default=1` → `stream index` nhỏ nhất.
+- Tự đọc `start_time` của track phụ đề: nếu lệch `> 20ms` so với mốc 0, script in cảnh báo `[WARN]` để kiểm tra lại bằng `sync-check`.
 - Mã thoát: `1` (không tạo file) nếu không có track tiếng Anh thường nào — **không bao giờ fallback sang SDH**.
 
 ### `inspect` — Quét trước khi dịch / ghép / tách
@@ -125,8 +126,13 @@ In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo m�
 ### `build` — Lắp bản dịch JSON đúng timestamp gốc (hỗ trợ `merge` / `split` / `rebalance`)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10] [--allow-time-overflow]
 ```
+
+- **Ràng buộc chống lệch:**
+  - Chặn `merge` / `rebalance` nhảy cóc qua block thoại ở giữa (chỉ cho bỏ qua block nhạc/credit).
+  - Cảnh báo `[WARN]` nếu `merge` qua khoảng nghỉ `> 1500ms` hoặc tổng thời lượng `> 8s`.
+  - Chặn `"times"` chỉ định tay vượt biên block gốc quá `±50ms` (trừ khi thêm `--allow-time-overflow`) và kiểm tra chồng lấn / `start >= end` toàn bộ đầu ra trước khi ghi file.
 
 - **Định dạng 1 (phẳng, tương thích ngược):** `{"1": "Xin chào.", "2": null}`.
 - **Định dạng 2 (có cấu trúc, làm trực tiếp ghép/tách/tái cân bằng):**
@@ -161,10 +167,26 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 
 
 Mặc định lưu ra `<stem>.wrap.srt`. Không chứa cụm từ cứng theo phim; truyền `--spec` (tự đọc mục `Thuật ngữ / Tên riêng` hoặc khối ```` ```protected-terms ````) hoặc `--terms` (file text/JSON) để bảo vệ cụm từ riêng. Không phá dòng của block nhiều người nói (`>= 2` dòng bắt đầu bằng `- `) và không động vào thẻ `<i>` nội dòng phức tạp.
 
+### `shift` — Dịch mốc thời gian / đổi hệ số FPS cho file `.srt`
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" shift "<srt>" [--offset-ms 0] [--scale 1.0] [--from-fps 25 --to-fps 23.976] (--in-place | --out "<out.srt>")
+```
+
+Công thức đổi FPS: `t_mới = t_cũ × (from_fps / to_fps) + offset_ms` (kẹp `>= 0ms`, xuất UTF-8 CRLF không BOM, đánh số `1..N`).
+
+### `sync-check` — Kiểm tra lệch / trôi phụ đề so với audio trong `.mkv`
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" sync-check "<mkv>" "<srt>" [--samples 8] [--window-sec 45] [--max-offset 3000] [--step-ms 100] [--noise -28] [--min-dur 0.10] [--workers N] [--json]
+```
+
+Lấy mẫu rải đều các cửa sổ âm thanh (`-vn`, chỉ giải mã audio bằng `ffmpeg silencedetect` song song) để đo tỷ lệ thời lượng phụ đề khớp vùng có tiếng ở độ lệch `0ms` so với `±max-offset`. Phân loại: `OK` (mã `0`), `SHIFTED` (lệch hằng số, gợi ý lệnh `shift`), `DRIFTING` (đầu vs cuối phim lệch ngược nhau — nghi sai FPS/bản release), hoặc `LENGTH_MISMATCH` (phụ đề vượt quá độ dài video).
+
 ### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--max-line 42] [--orig "<eng_srt>"]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--max-line 42] [--orig "<eng_srt>"] [--mkv "<mkv>"] [--strict-sync]
 ```
 
 - **Lỗi `[FAIL]` (mã thoát `1`):**
@@ -173,7 +195,9 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--m
   - Lệch số lượng thẻ `<i>` và `</i>`.
   - Còn sót ký hiệu `♪` hoặc credit phụ đề (`Captioning sponsored by`, `Captioned by`, `Media Access Group`, `wgbh.org`, `Subtitles by`).
   - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
-- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, hoặc mốc đầu/cuối lệch so với `--orig` sau khi lọc nhạc/credit.
+  - Sub cuối vượt quá độ dài `--mkv` hơn `2s`.
+  - Khi bật `--strict-sync` kèm `--orig`: block gốc bị sót không chồng thời gian, block Việt mồ côi, độ lệch trung vị `>= 150ms`, hoặc trôi dần quý đầu → quý cuối `>= 300ms`.
+- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, hoặc cảnh báo đồng bộ so với `--orig` (khi không bật `--strict-sync`).
 
 ---
 

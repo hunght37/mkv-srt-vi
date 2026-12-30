@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
 import shutil
+import statistics
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -517,6 +519,33 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
     return 0
 
 
+def probe_media_info(mkv_path: Path) -> dict:
+    ffprobe_bin = shutil.which("ffprobe")
+    if not ffprobe_bin:
+        print("Lỗi: Chưa tìm thấy `ffprobe` trong PATH (thường đi kèm với `ffmpeg`).", file=sys.stderr)
+        sys.exit(1)
+    cmd = [
+        ffprobe_bin, "-v", "error",
+        "-show_entries",
+        "format=start_time,duration:stream=index,codec_type,codec_name,start_time,avg_frame_rate,r_frame_rate:stream_tags=language,title:stream_disposition=hearing_impaired,forced,default",
+        "-of", "json", str(mkv_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    if res.returncode != 0:
+        print(f"Lỗi ffprobe: {res.stderr.strip()}", file=sys.stderr)
+        sys.exit(1)
+    return json.loads(res.stdout or "{}")
+
+
+def _parse_sec_ms(value: object) -> int | None:
+    if value is None:
+        return None
+    try:
+        return int(round(float(value) * 1000))
+    except (TypeError, ValueError):
+        return None
+
+
 def probe_subtitle_streams(mkv_path: Path) -> list[dict]:
     ffprobe_bin = shutil.which("ffprobe")
     if not ffprobe_bin:
@@ -524,7 +553,7 @@ def probe_subtitle_streams(mkv_path: Path) -> list[dict]:
         sys.exit(1)
     cmd = [
         ffprobe_bin, "-v", "error", "-select_streams", "s",
-        "-show_entries", "stream=index,codec_name:stream_tags=language,title:stream_disposition=hearing_impaired,forced,default",
+        "-show_entries", "stream=index,codec_name,start_time:stream_tags=language,title:stream_disposition=hearing_impaired,forced,default",
         "-of", "json", str(mkv_path),
     ]
     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
@@ -532,6 +561,26 @@ def probe_subtitle_streams(mkv_path: Path) -> list[dict]:
         print(f"Lỗi ffprobe: {res.stderr.strip()}", file=sys.stderr)
         sys.exit(1)
     return json.loads(res.stdout or "{}").get("streams", [])
+
+
+def probe_stream_sync_offsets(mkv_path: Path, sub_stream_idx: int | None = None) -> tuple[int | None, int | None, int | None]:
+    """Trả về (duration_ms, ref_av_start_ms, sub_start_ms) từ ffprobe."""
+    info = probe_media_info(mkv_path)
+    fmt = info.get("format") or {}
+    dur_ms = _parse_sec_ms(fmt.get("duration"))
+    streams = info.get("streams") or []
+    ref_start: int | None = None
+    sub_start: int | None = None
+    for s in streams:
+        st_ms = _parse_sec_ms(s.get("start_time"))
+        stype = s.get("codec_type")
+        if stype == "video" and ref_start is None and st_ms is not None:
+            ref_start = st_ms
+        elif stype == "audio" and ref_start is None and st_ms is not None:
+            ref_start = st_ms
+        if sub_stream_idx is not None and s.get("index") == sub_stream_idx:
+            sub_start = st_ms
+    return dur_ms, ref_start, sub_start
 
 
 def stream_label(s: dict) -> str:
@@ -622,6 +671,14 @@ def cmd_extract_srt(args: argparse.Namespace) -> int:
 
     blocks, _, _ = read_srt(out_path)
     print(f"Đã chọn: {stream_label(chosen)}")
+    if chosen.get("start_time") is not None:
+        sub_ms = _parse_sec_ms(chosen.get("start_time"))
+        if sub_ms is not None and abs(sub_ms) > 20:
+            print(
+                f"  [WARN] Track phụ đề có start_time={chosen.get('start_time')}s ({sub_ms:+d}ms). "
+                f"Kiểm tra đồng bộ với video bằng `sync-check` trước khi dịch!",
+                file=sys.stderr,
+            )
     print(f"Đã xuất: {out_path} ({len(blocks)} block, {out_path.stat().st_size} B)")
     return 0
 
@@ -634,12 +691,13 @@ def detect_silences(
     noise: int = -28,
     min_dur: float = 0.10,
 ) -> list[tuple[int, int, float]]:
-    """Trả về danh sách (abs_start_ms, abs_end_ms, dur_s) trong cửa sổ thời gian."""
+    """Trả về danh sách (abs_start_ms, abs_end_ms, dur_s) trong cửa sổ thời gian (bỏ giải mã video)."""
     cmd = [
         ffmpeg_bin, "-nostdin", "-hide_banner",
         "-ss", fmt_ms(start_ms).replace(",", "."),
         "-to", fmt_ms(end_ms).replace(",", "."),
         "-i", str(mkv_path),
+        "-vn",
         "-af", f"silencedetect=noise={noise}dB:d={min_dur}",
         "-f", "null", "-",
     ]
@@ -653,6 +711,147 @@ def detect_silences(
         abs_e = start_ms + int(round(float(e_str) * 1000))
         hits.append((abs_s, abs_e, float(d_str)))
     return hits
+
+
+def invert_silences_to_speech(
+    win_start: int,
+    win_end: int,
+    silences: list[tuple[int, int, float]],
+) -> list[tuple[int, int]]:
+    """Chuyển danh sách khoảng lặng thành danh sách đoạn có âm thanh/thoại trong [win_start, win_end]."""
+    clipped = sorted(
+        (max(win_start, s), min(win_end, e))
+        for s, e, _ in silences
+        if min(win_end, e) > max(win_start, s)
+    )
+    speech: list[tuple[int, int]] = []
+    cur = win_start
+    for s, e in clipped:
+        if s > cur:
+            speech.append((cur, s))
+        cur = max(cur, e)
+    if cur < win_end:
+        speech.append((cur, win_end))
+    return speech
+
+
+def overlap_ms(a_start: int, a_end: int, intervals: list[tuple[int, int]]) -> int:
+    total = 0
+    for s, e in intervals:
+        if e <= a_start:
+            continue
+        if s >= a_end:
+            break
+        total += min(a_end, e) - max(a_start, s)
+    return total
+
+
+def score_offset(
+    blocks: list[SrtBlock],
+    speech_intervals: list[tuple[int, int]],
+    offset_ms: int,
+    win_start: int,
+    win_end: int,
+) -> tuple[float, int]:
+    """Trả về (điểm Youden J = P(tiếng|có sub) - P(tiếng|không sub), tổng ms sub trong cửa sổ).
+
+    Dùng hiệu hai tỷ lệ giúp tránh bị đánh lừa bởi các đoạn nhạc nền to ở cuối tập.
+    """
+    win_len = win_end - win_start
+    if win_len <= 0:
+        return 0.0, 0
+    speech_total = sum(e - s for s, e in speech_intervals)
+    sub_total = 0
+    hit_total = 0
+    for b in blocks:
+        s = b.start_ms + offset_ms
+        e = b.end_ms + offset_ms
+        cs = max(win_start, s)
+        ce = min(win_end, e)
+        if ce <= cs:
+            continue
+        sub_total += ce - cs
+        hit_total += overlap_ms(cs, ce, speech_intervals)
+    non_sub = win_len - sub_total
+    if sub_total == 0 or non_sub <= 0:
+        return 0.0, 0
+    tpr = hit_total / sub_total
+    fpr = (speech_total - hit_total) / non_sub
+    return tpr - fpr, sub_total
+
+
+def analyze_alignment(
+    vi_blocks: list[SrtBlock],
+    en_clean: list[SrtBlock],
+) -> dict:
+    """Đối chiếu đồng bộ toàn tập giữa .vi.srt và .eng.srt (đã lọc nhạc/credit)."""
+    if not vi_blocks or not en_clean:
+        return {
+            "start_exact": 0,
+            "end_exact": 0,
+            "en_covered": 0,
+            "en_total": len(en_clean),
+            "en_coverage_pct": 0.0,
+            "unmatched_en": [],
+            "orphan_vi": [],
+            "median_diff_ms": 0,
+            "first_q_diff_ms": 0,
+            "last_q_diff_ms": 0,
+            "drift_ms": 0,
+            "max_abs_diff_ms": 0,
+        }
+
+    en_starts = sorted(b.start_ms for b in en_clean)
+    en_ends = {b.end_ms for b in en_clean}
+    en_starts_set = set(en_starts)
+
+    start_exact = 0
+    end_exact = 0
+    signed_diffs: list[int] = []
+    orphan_vi: list[int] = []
+
+    en_intervals = [(b.start_ms, b.end_ms) for b in en_clean]
+    for vb in vi_blocks:
+        if vb.start_ms in en_starts_set or any((vb.start_ms + d) in en_starts_set for d in (-1, 1)):
+            start_exact += 1
+        if vb.end_ms in en_ends or any((vb.end_ms + d) in en_ends for d in (-1, 1)):
+            end_exact += 1
+
+        pos = bisect.bisect_left(en_starts, vb.start_ms)
+        cands: list[int] = []
+        if pos < len(en_starts):
+            cands.append(vb.start_ms - en_starts[pos])
+        if pos > 0:
+            cands.append(vb.start_ms - en_starts[pos - 1])
+        signed_diffs.append(min(cands, key=abs))
+
+        if overlap_ms(vb.start_ms, vb.end_ms, en_intervals) == 0:
+            orphan_vi.append(vb.index)
+
+    vi_intervals = sorted((b.start_ms, b.end_ms) for b in vi_blocks)
+    unmatched_en = [
+        eb.index for eb in en_clean
+        if overlap_ms(eb.start_ms, eb.end_ms, vi_intervals) == 0
+    ]
+
+    median_diff = int(round(statistics.median(signed_diffs)))
+    q = max(1, len(signed_diffs) // 4)
+    first_q = int(round(statistics.median(signed_diffs[:q])))
+    last_q = int(round(statistics.median(signed_diffs[-q:])))
+    return {
+        "start_exact": start_exact,
+        "end_exact": end_exact,
+        "en_covered": len(en_clean) - len(unmatched_en),
+        "en_total": len(en_clean),
+        "en_coverage_pct": (len(en_clean) - len(unmatched_en)) * 100.0 / len(en_clean),
+        "unmatched_en": unmatched_en,
+        "orphan_vi": orphan_vi,
+        "median_diff_ms": median_diff,
+        "first_q_diff_ms": first_q,
+        "last_q_diff_ms": last_q,
+        "drift_ms": last_q - first_q,
+        "max_abs_diff_ms": max(abs(d) for d in signed_diffs),
+    }
 
 
 def split_window_times(
@@ -703,11 +902,9 @@ def split_window_times(
     left_gap = safe_gap // 2
     right_gap = safe_gap - left_gap
     for mid in mids:
-        seg_end = mid - left_gap
-        if seg_end <= cur:
-            seg_end = cur + 1
+        seg_end = min(end_ms - 1, max(cur + 1, mid - left_gap))
         windows.append((cur, seg_end))
-        cur = mid + right_gap
+        cur = min(end_ms - 1, max(seg_end, mid + right_gap))
     windows.append((cur, max(cur + 1, end_ms)))
     return windows
 
@@ -892,13 +1089,24 @@ def cmd_build(args: argparse.Namespace) -> int:
     ops_by_first: dict[int, tuple[str, dict]] = {}
 
     def register_op(kind: str, indices: list[int], spec_item: dict) -> str | None:
-        for idx in indices:
+        ordered = sorted(indices)
+        for idx in ordered:
             if idx not in eng_by_idx:
                 return f"Thao tác {kind} tham chiếu block không tồn tại: {idx}"
             if idx in consumed:
                 return f"Block {idx} bị dùng trùng ở nhiều thao tác merge/split/rebalance."
-        first = min(indices)
-        consumed.update(indices)
+        if kind in ("merge", "rebalance"):
+            # Chặn gộp/tái cân bằng nhảy cóc qua block thoại ở giữa (dễ gây mất thoại & lệch sub)
+            for b in eng_blocks:
+                if ordered[0] < b.index < ordered[-1] and b.index not in ordered:
+                    is_skip_ok = CREDIT_RE.search(strip_tags(b.text)) or is_pure_music(b.text)
+                    if not is_skip_ok:
+                        return (
+                            f"Thao tác {kind} {ordered} nhảy qua block thoại {b.index} ở giữa "
+                            f"(nguy cơ mất thoại và lệch video)."
+                        )
+        first = ordered[0]
+        consumed.update(ordered)
         ops_by_first[first] = (kind, spec_item)
         return None
 
@@ -949,6 +1157,13 @@ def cmd_build(args: argparse.Namespace) -> int:
                 if ws >= we or ws < prev_e:
                     raise ValueError(f"Mốc 'times' không hợp lệ hoặc chồng lấn: {windows}")
                 prev_e = we
+            if not args.allow_time_overflow:
+                if windows[0][0] < start_ms - 50 or windows[-1][1] > end_ms + 50:
+                    raise ValueError(
+                        f"Mốc 'times' vượt ngoài biên block gốc "
+                        f"[{fmt_ms(start_ms)} --> {fmt_ms(end_ms)}]: {windows} "
+                        f"(thêm --allow-time-overflow nếu cố ý nới)."
+                    )
         else:
             silences = None
             if ffmpeg_bin and mkv_path:
@@ -970,6 +1185,7 @@ def cmd_build(args: argparse.Namespace) -> int:
     merged_n = 0
     split_n = 0
     rebal_n = 0
+    sync_warnings: list[str] = []
 
     try:
         for b in eng_blocks:
@@ -977,6 +1193,19 @@ def cmd_build(args: argparse.Namespace) -> int:
                 kind, item = ops_by_first[b.index]
                 if kind == "merge":
                     grp = [eng_by_idx[i] for i in item["blocks"]]
+                    max_gap_in_grp = max(
+                        (grp[k + 1].start_ms - grp[k].end_ms for k in range(len(grp) - 1)),
+                        default=0,
+                    )
+                    total_dur = grp[-1].end_ms - grp[0].start_ms
+                    if max_gap_in_grp > 1500:
+                        sync_warnings.append(
+                            f"merge {item['blocks']} qua khoảng nghỉ dài {max_gap_in_grp}ms (dễ lệch cảnh)"
+                        )
+                    if total_dur > 8000:
+                        sync_warnings.append(
+                            f"merge {item['blocks']} có thời lượng {total_dur}ms (> 8s)"
+                        )
                     txt = str(item["text"]).strip()
                     if args.auto_wrap:
                         txt = wrap_single_text(txt, max_line=args.max_line, protected_phrases=protected)
@@ -1029,10 +1258,239 @@ def cmd_build(args: argparse.Namespace) -> int:
     if merged_n or split_n or rebal_n:
         print(f"Đã áp dụng thao tác: {merged_n} ghép, {split_n} tách, {rebal_n} tái cân bằng.")
 
+    # Kiểm tra an toàn thứ tự/chồng lấn trước khi ghi file
+    prev_end = -1
+    for pos, ob in enumerate(out, start=1):
+        if ob.start_ms >= ob.end_ms:
+            print(
+                f"Lỗi timeline ở block đầu ra {pos}: start >= end ({fmt_ms(ob.start_ms)} --> {fmt_ms(ob.end_ms)})",
+                file=sys.stderr,
+            )
+            return 1
+        if ob.start_ms < prev_end:
+            print(
+                f"Lỗi chồng lấn timeline ở block đầu ra {pos}: "
+                f"{fmt_ms(ob.start_ms)} < {fmt_ms(prev_end)}",
+                file=sys.stderr,
+            )
+            return 1
+        prev_end = ob.end_ms
+
+    for sw in sync_warnings:
+        print(f"  [WARN] {sw}", file=sys.stderr)
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     write_srt(out_path, out)
     print(f"Đã xuất: {out_path} ({len(out)} block, bỏ qua {skipped} block rỗng/null, đánh số 1..{len(out)})")
     return 0
+
+
+def cmd_shift(args: argparse.Namespace) -> int:
+    srt_path = Path(args.srt).expanduser().resolve()
+    if not srt_path.is_file():
+        print(f"Lỗi: Không tìm thấy file: {srt_path}", file=sys.stderr)
+        return 1
+
+    scale = float(args.scale)
+    if args.from_fps is not None or args.to_fps is not None:
+        if args.from_fps is None or args.to_fps is None or args.from_fps <= 0 or args.to_fps <= 0:
+            print("Lỗi: Cần truyền cả --from-fps và --to-fps (> 0).", file=sys.stderr)
+            return 1
+        scale *= args.from_fps / args.to_fps
+    if scale <= 0:
+        print("Lỗi: --scale phải > 0.", file=sys.stderr)
+        return 1
+
+    blocks, _, _ = read_srt(srt_path)
+    if not blocks:
+        print("Lỗi: File .srt rỗng hoặc không parse được.", file=sys.stderr)
+        return 1
+
+    out: list[SrtBlock] = []
+    clamped = 0
+    for b in blocks:
+        ns = int(round(b.start_ms * scale)) + args.offset_ms
+        ne = int(round(b.end_ms * scale)) + args.offset_ms
+        if ns < 0:
+            clamped += 1
+            dur = max(1, ne - ns)
+            ns = 0
+            ne = dur
+        if ne <= ns:
+            ne = ns + 1
+        out.append(SrtBlock(b.index, ns, ne, b.text))
+
+    out_path = (
+        srt_path
+        if args.in_place
+        else (Path(args.out).expanduser().resolve() if args.out else srt_path.with_name(srt_path.stem + ".shift.srt"))
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    write_srt(out_path, out)
+    extra = f", kẹp 0ms={clamped}" if clamped else ""
+    print(f"Đã dịch mốc thời gian (offset={args.offset_ms:+d}ms, scale={scale:.6f}{extra}) -> {out_path}")
+    return 0
+
+
+def cmd_sync_check(args: argparse.Namespace) -> int:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("Lỗi: Chưa tìm thấy `ffmpeg` trong PATH.", file=sys.stderr)
+        return 1
+    mkv_path = Path(args.mkv).expanduser().resolve()
+    srt_path = Path(args.srt).expanduser().resolve()
+    if not mkv_path.is_file() or not srt_path.is_file():
+        print("Lỗi: Không tìm thấy file video hoặc phụ đề.", file=sys.stderr)
+        return 1
+
+    blocks, _, _ = read_srt(srt_path)
+    clean, _, _, _ = clean_blocks(blocks)
+    if not clean:
+        print("Lỗi: File .srt không có block thoại hợp lệ.", file=sys.stderr)
+        return 1
+
+    dur_ms, ref_start_ms, _ = probe_stream_sync_offsets(mkv_path)
+    win_ms = max(10_000, int(args.window_sec * 1000))
+    span_start = clean[0].start_ms
+    span_end = clean[-1].end_ms
+    if dur_ms is not None and span_end > dur_ms + 1000:
+        print(
+            f"[WARN] Phụ đề kéo dài quá video: last={fmt_ms(span_end)} > video={fmt_ms(dur_ms)} "
+            f"(nghi sai FPS hoặc sai bản release!)."
+        )
+    if ref_start_ms is not None and abs(ref_start_ms) > 20:
+        print(f"[INFO] Stream gốc có start_time={ref_start_ms:+d}ms.")
+
+    if span_end - span_start <= win_ms:
+        windows = [(max(0, span_start - args.max_offset), span_end + args.max_offset)]
+    else:
+        n = max(1, args.samples)
+        usable = span_end - span_start - win_ms
+        windows = []
+        for i in range(n):
+            frac = 0.0 if n == 1 else i / (n - 1)
+            ws = span_start + int(round(usable * frac))
+            we = ws + win_ms
+            if dur_ms is not None:
+                we = min(dur_ms, we)
+            if we > ws + 5000:
+                windows.append((ws, we))
+
+    workers = max(1, min(args.workers, len(windows)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futs = [
+            (ws, we, pool.submit(detect_silences, ffmpeg_bin, mkv_path, ws, we, args.noise, args.min_dur))
+            for ws, we in windows
+        ]
+        win_speech = [(ws, we, invert_silences_to_speech(ws, we, fut.result())) for ws, we, fut in futs]
+
+    offsets = list(range(-args.max_offset, args.max_offset + 1, args.step_ms))
+    if 0 not in offsets:
+        offsets.append(0)
+        offsets.sort()
+
+    def pooled_score(subset: list[tuple[int, int, list[tuple[int, int]]]], off: int) -> float:
+        hit_sum = 0.0
+        w_sum = 0
+        for ws, we, sp in subset:
+            sc, sub_ms = score_offset(clean, sp, off, ws, we)
+            hit_sum += sc * sub_ms
+            w_sum += sub_ms
+        return (hit_sum / w_sum) if w_sum else 0.0
+
+    zero_score = pooled_score(win_speech, 0)
+    scored = [(off, pooled_score(win_speech, off)) for off in offsets]
+    best_off, best_score = max(scored, key=lambda item: (item[1], -abs(item[0])))
+
+    per_win: list[dict] = []
+    for ws, we, sp in win_speech:
+        z_sc, sub_ms = score_offset(clean, sp, 0, ws, we)
+        b_off, b_sc = max(
+            ((off, score_offset(clean, sp, off, ws, we)[0]) for off in offsets),
+            key=lambda item: (item[1], -abs(item[0])),
+        )
+        per_win.append({
+            "window": f"{fmt_ms(ws)}-->{fmt_ms(we)}",
+            "zero_score": round(z_sc, 3),
+            "best_offset_ms": b_off,
+            "best_score": round(b_sc, 3),
+            "sub_ms": sub_ms,
+        })
+
+    half = max(1, len(win_speech) // 2)
+    early_set = win_speech[:half]
+    late_set = win_speech[-half:]
+    early_off, early_sc = max(
+        ((off, pooled_score(early_set, off)) for off in offsets),
+        key=lambda item: (item[1], -abs(item[0])),
+    )
+    late_off, late_sc = max(
+        ((off, pooled_score(late_set, off)) for off in offsets),
+        key=lambda item: (item[1], -abs(item[0])),
+    )
+    early_gain = early_sc - pooled_score(early_set, 0)
+    late_gain = late_sc - pooled_score(late_set, 0)
+    drift_ms = late_off - early_off
+    gain = best_score - zero_score
+
+    verdict = "OK"
+    if dur_ms is not None and span_end > dur_ms + 1500:
+        verdict = "LENGTH_MISMATCH"
+    elif (
+        len(win_speech) >= 4
+        and abs(drift_ms) >= 700
+        and max(early_gain, late_gain) >= 0.04
+        and abs(early_off - late_off) > abs(best_off) * 0.5
+        and (early_sc + late_sc) / 2.0 > best_score + 0.03
+    ):
+        verdict = "DRIFTING"
+    elif abs(best_off) >= 300 and gain >= 0.04:
+        verdict = "SHIFTED"
+
+    if args.json:
+        print(json.dumps({
+            "verdict": verdict,
+            "video_duration_ms": dur_ms,
+            "srt_last_end_ms": span_end,
+            "zero_score": round(zero_score, 3),
+            "best_offset_ms": best_off,
+            "best_score": round(best_score, 3),
+            "gain": round(gain, 3),
+            "early_offset_ms": early_off,
+            "late_offset_ms": late_off,
+            "drift_ms": drift_ms,
+            "windows": per_win,
+        }, ensure_ascii=False, indent=2))
+    else:
+        print(f"Sync-check: {srt_path.name} vs {mkv_path.name}")
+        if dur_ms is not None:
+            print(f"  Thời lượng: SRT cuối={fmt_ms(span_end)} | Video={fmt_ms(dur_ms)}")
+        print(
+            f"  Điểm khớp tiếng @0ms: {zero_score * 100:.1f}% | "
+            f"Tốt nhất: {best_off:+d}ms ({best_score * 100:.1f}%, Δ={gain * 100:+.1f}%)"
+        )
+        print(f"  Đầu vs cuối phim: đầu={early_off:+d}ms | cuối={late_off:+d}ms (trôi={drift_ms:+d}ms)")
+        for w in per_win:
+            print(
+                f"    {w['window']} :: @0ms={w['zero_score'] * 100:.1f}% | "
+                f"best={w['best_offset_ms']:+d}ms ({w['best_score'] * 100:.1f}%)"
+            )
+        if verdict == "OK":
+            print("  [PASS] Phụ đề khớp nhịp âm thanh video.")
+        elif verdict == "SHIFTED":
+            print(
+                f"  [FAIL] Nghi lệch hằng số {best_off:+d}ms! "
+                f"Thử: srt_tool.py shift \"{srt_path}\" --offset-ms {best_off}"
+            )
+        elif verdict == "DRIFTING":
+            print(
+                f"  [FAIL] Nghi trôi tuyến tính (đầu {early_off:+d}ms -> cuối {late_off:+d}ms, Δ={drift_ms:+d}ms) "
+                f"— kiểm tra FPS (VD: 25 <-> 23.976) hoặc bản release khác!"
+            )
+        else:
+            print("  [FAIL] Phụ đề dài vượt quá video — nghi sai bản release hoặc sai FPS!")
+
+    return 0 if verdict == "OK" else 1
 
 
 def cmd_audit(args: argparse.Namespace) -> int:
@@ -1117,10 +1575,17 @@ def cmd_audit(args: argparse.Namespace) -> int:
             + "; ".join(f"{a.index}->{b.index}" for a, b in dangling[:10])
         )
 
+    sync_summary = ""
     if args.orig:
         orig_blocks, _, _ = read_srt(Path(args.orig).expanduser().resolve())
         orig_clean, _, _, _ = clean_blocks(orig_blocks)
         if orig_clean:
+            al = analyze_alignment(blocks, orig_clean)
+            sync_summary = (
+                f" | sync: start={al['start_exact']}/{len(blocks)} "
+                f"cov={al['en_coverage_pct']:.1f}% med={al['median_diff_ms']:+d}ms "
+                f"drift={al['drift_ms']:+d}ms"
+            )
             if blocks[0].start_ms != orig_clean[0].start_ms:
                 warnings.append(
                     f"Mốc đầu khác file gốc sau lọc: VI={fmt_ms(blocks[0].start_ms)} vs EN={fmt_ms(orig_clean[0].start_ms)}"
@@ -1129,8 +1594,51 @@ def cmd_audit(args: argparse.Namespace) -> int:
                 warnings.append(
                     f"Mốc cuối khác file gốc sau lọc: VI={fmt_ms(blocks[-1].end_ms)} vs EN={fmt_ms(orig_clean[-1].end_ms)}"
                 )
+            if al["unmatched_en"]:
+                msg = (
+                    f"Có {len(al['unmatched_en'])} block gốc không có sub Việt chồng thời gian "
+                    f"(nghi sót/lệch block): {al['unmatched_en'][:15]}"
+                )
+                (errors if args.strict_sync else warnings).append(msg)
+            if al["orphan_vi"]:
+                msg = (
+                    f"Có {len(al['orphan_vi'])} block Việt không trùng thời gian với block gốc nào "
+                    f"(nghi lệch timeline): {al['orphan_vi'][:15]}"
+                )
+                (errors if args.strict_sync else warnings).append(msg)
+            if abs(al["median_diff_ms"]) >= 150:
+                msg = f"Độ lệch trung vị so với file gốc lớn ({al['median_diff_ms']:+d}ms) — nghi lệch toàn file!"
+                (errors if args.strict_sync else warnings).append(msg)
+            if len(blocks) >= 20 and abs(al["drift_ms"]) >= 300:
+                msg = (
+                    f"Nghi trôi dần timeline: quý đầu={al['first_q_diff_ms']:+d}ms "
+                    f"-> quý cuối={al['last_q_diff_ms']:+d}ms (Δ={al['drift_ms']:+d}ms)!"
+                )
+                (errors if args.strict_sync else warnings).append(msg)
 
-    print(f"Audit: {vi_path.name} | {len(blocks)} block | 1..{len(blocks)} | size={vi_path.stat().st_size} B")
+    long_dur = [b.index for b in blocks if (b.end_ms - b.start_ms) > 9000]
+    if long_dur:
+        warnings.append(f"Block dài > 9s (nghi ghép qua cảnh nghỉ): {long_dur[:10]}")
+
+    if args.mkv:
+        mkv_path = Path(args.mkv).expanduser().resolve()
+        if not mkv_path.is_file():
+            errors.append(f"Không tìm thấy file --mkv: {mkv_path}")
+        else:
+            dur_ms, ref_start, _ = probe_stream_sync_offsets(mkv_path)
+            if dur_ms is not None:
+                if blocks[-1].end_ms > dur_ms + 2000:
+                    errors.append(
+                        f"Sub cuối vượt quá độ dài video: VI={fmt_ms(blocks[-1].end_ms)} > MKV={fmt_ms(dur_ms)}"
+                    )
+                elif blocks[-1].end_ms > dur_ms + 500:
+                    warnings.append(
+                        f"Sub cuối nhỉnh hơn độ dài video: VI={fmt_ms(blocks[-1].end_ms)} vs MKV={fmt_ms(dur_ms)}"
+                    )
+            if ref_start is not None and abs(ref_start) > 20:
+                warnings.append(f"Stream A/V trong MKV có start_time={ref_start:+d}ms.")
+
+    print(f"Audit: {vi_path.name} | {len(blocks)} block | 1..{len(blocks)} | size={vi_path.stat().st_size} B{sync_summary}")
     for w in warnings:
         print(f"  [WARN] {w}")
     for e in errors:
@@ -1209,12 +1717,38 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--gap-ms", type=int, default=100, help="Khe hở mặc định (ms) khi split/rebalance (mặc định: 100)")
     pb.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB cho silencedetect khi truyền --mkv")
     pb.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu khoảng lặng (giây)")
+    pb.add_argument("--allow-time-overflow", action="store_true", help="Cho phép explicit 'times' nới vượt biên block gốc")
     pb.set_defaults(func=cmd_build)
+
+    psh = sub.add_parser("shift", help="Dịch mốc thời gian hoặc đổi hệ số FPS cho file .srt.")
+    psh.add_argument("srt")
+    psh.add_argument("--offset-ms", type=int, default=0, help="Cộng/trừ hằng số ms (VD: -1500 hoặc 2500)")
+    psh.add_argument("--scale", type=float, default=1.0, help="Nhân hệ số co giãn thời gian (mặc định: 1.0)")
+    psh.add_argument("--from-fps", type=float, help="FPS nguồn (VD: 25) để quy đổi sang --to-fps")
+    psh.add_argument("--to-fps", type=float, help="FPS đích của video (VD: 23.976)")
+    psh.add_argument("--in-place", action="store_true")
+    psh.add_argument("--out")
+    psh.set_defaults(func=cmd_shift)
+
+    psc = sub.add_parser("sync-check", help="Kiểm tra nhanh phụ đề .srt có bị lệch hay trôi so với audio trong .mkv.")
+    psc.add_argument("mkv")
+    psc.add_argument("srt")
+    psc.add_argument("--samples", type=int, default=8, help="Số cửa sổ lấy mẫu rải đều (mặc định: 8)")
+    psc.add_argument("--window-sec", type=int, default=45, help="Độ dài mỗi cửa sổ giây (mặc định: 45)")
+    psc.add_argument("--max-offset", type=int, default=3000, help="Biên quét độ lệch ±ms (mặc định: 3000)")
+    psc.add_argument("--step-ms", type=int, default=100, help="Bước quét độ lệch ms (mặc định: 100)")
+    psc.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB cho silencedetect (mặc định: -28)")
+    psc.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu khoảng lặng giây (mặc định: 0.10)")
+    psc.add_argument("--workers", type=int, default=default_workers, help=f"Số ffmpeg song song (mặc định: {default_workers})")
+    psc.add_argument("--json", action="store_true", help="Xuất kết quả dạng JSON")
+    psc.set_defaults(func=cmd_sync_check)
 
     pa = sub.add_parser("audit", help="Kiểm tra bắt buộc file .vi.srt đầu ra.")
     pa.add_argument("vi_srt")
     pa.add_argument("--max-line", type=int, default=42)
-    pa.add_argument("--orig", help="File .srt gốc để đối chiếu mốc đầu/cuối")
+    pa.add_argument("--orig", help="File .srt gốc để đối chiếu đồng bộ toàn tập")
+    pa.add_argument("--mkv", help="File .mkv để kiểm tra tổng độ dài & start_time stream")
+    pa.add_argument("--strict-sync", action="store_true", help="Đổi các cảnh báo lệch đồng bộ thành [FAIL]")
     pa.set_defaults(func=cmd_audit)
 
     return p
