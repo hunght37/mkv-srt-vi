@@ -38,6 +38,12 @@ INITIAL_END_RE = re.compile(r"(?:^|[\s(\"'“])[A-Z]\.$")
 PROTECTED_PHRASES: tuple[str, ...] = ()
 SPEC_TERM_SECTION_RE = re.compile(r"(thuật ngữ|tên riêng|quy ước)", re.I)
 FENCED_TERMS_RE = re.compile(r"```protected-terms\s*\n(.*?)```", re.S | re.I)
+PRONOUN_MATRIX_RE = re.compile(r"```pronoun-matrix\s*\n(.*?)```", re.S | re.I)
+PRONOUN_RISK_TITLE_RE = re.compile(
+    r"\b(?:mr|mrs|ms|dr|prof|sir|ma['’]am|boss|dad|mom|mommy|mother|father|son|daughter|honey|babe|partner|chief|captain|detective|judge|your\s+honor|officer|sarge|agent|director|senator|general)\b\.?",
+    re.I,
+)
+THIRD_PERSON_AFTER_RE = r"(?!\s+(?:ấy|ta|đó|kia|này|trai|gái|họ|chồng|vợ|ruột|rể|dâu)\b)"
 BREAK_WORDS = frozenset({
     "nhưng", "mà", "nên", "vì", "để", "khi", "và", "hoặc", "rằng", "nếu",
     "của", "tại", "trong", "với", "về", "cho", "từ", "lúc", "trước", "sau",
@@ -424,6 +430,235 @@ def cmd_wrap(args: argparse.Namespace) -> int:
     return 0
 
 
+def detect_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> list[str]:
+    """Gắn cờ các block dễ nhầm vai vế/người nói để ưu tiên kiểm tra ảnh trước khi dịch."""
+    risks: list[str] = []
+    plain = strip_tags(text).strip()
+    if is_multi_speaker(text) or re.match(r"^(?:both|all)\s*:", plain, re.I):
+        risks.append("multi_speaker")
+    if PRONOUN_RISK_TITLE_RE.search(plain):
+        risks.append("title_cue")
+    if "<i>" in text and (prev_gap_ms is None or prev_gap_ms >= 1200):
+        risks.append("italic_offscreen")
+    if (prev_gap_ms is not None and prev_gap_ms >= 2000) and re.search(r"\b(?:you|he|she|they|him|her)\b", plain, re.I):
+        risks.append("pronoun_after_cut")
+    return risks
+
+
+def load_pronoun_matrix(
+    show_spec: Path | None = None,
+    season_spec: Path | None = None,
+    ep_spec: Path | None = None,
+) -> dict:
+    """Nạp và hợp nhất khối ```pronoun-matrix theo thứ tự kế thừa show -> season -> episode."""
+    characters: dict[str, dict] = {}
+    rule_map: dict[tuple, dict] = {}
+
+    for layer_name, spec_path in (("show", show_spec), ("season", season_spec), ("ep", ep_spec)):
+        if spec_path is None:
+            continue
+        p = spec_path.expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Không tìm thấy file spec ({layer_name}): {p}")
+        text = p.read_text(encoding="utf-8-sig")
+        for raw_block in PRONOUN_MATRIX_RE.findall(text):
+            data = json.loads(raw_block)
+            if not isinstance(data, dict):
+                raise ValueError(f"Khối pronoun-matrix trong {p.name} phải là JSON object.")
+            for cid, info in (data.get("characters") or {}).items():
+                if isinstance(info, dict):
+                    key = str(cid).strip().upper()
+                    characters[key] = {**characters.get(key, {}), **info}
+            for raw_rule in (data.get("rules") or []):
+                if not isinstance(raw_rule, dict):
+                    continue
+                fr = str(raw_rule.get("from", "")).strip().upper()
+                to = str(raw_rule.get("to", "")).strip().upper()
+                if not fr or not to:
+                    continue
+                mode = str(raw_rule.get("mode", "default")).strip().lower() or "default"
+                fb = raw_rule.get("from_block")
+                tb = raw_rule.get("to_block")
+                rk = (fr, to, mode, fb, tb)
+                rule_map[rk] = {
+                    **raw_rule,
+                    "from": fr,
+                    "to": to,
+                    "mode": mode,
+                    "layer": layer_name,
+                }
+
+    return {"characters": characters, "rules": list(rule_map.values())}
+
+
+def resolve_pronoun_rule(
+    matrix: dict,
+    from_id: str,
+    to_id: str,
+    mode: str = "default",
+    block_idx: int | None = None,
+) -> dict | None:
+    """Chọn rule khớp cụ thể nhất: (đúng block range + đúng mode) > mode > default."""
+    fr = from_id.strip().upper()
+    to = to_id.strip().upper()
+    req_mode = (mode or "default").strip().lower()
+    candidates: list[tuple[tuple[int, int, int, int], dict]] = []
+    layer_rank = {"show": 0, "season": 1, "ep": 2}
+
+    for r in matrix.get("rules") or []:
+        if r.get("from") != fr or r.get("to") != to:
+            continue
+        rm = str(r.get("mode", "default")).lower()
+        if rm not in (req_mode, "default"):
+            continue
+        fb = r.get("from_block")
+        tb = r.get("to_block")
+        if block_idx is not None:
+            if fb is not None and block_idx < int(fb):
+                continue
+            if tb is not None and block_idx > int(tb):
+                continue
+        elif fb is not None or tb is not None:
+            continue
+
+        score = (
+            1 if (fb is not None or tb is not None) else 0,
+            1 if rm == req_mode else 0,
+            layer_rank.get(r.get("layer", "show"), 0),
+            -(int(tb) - int(fb)) if (fb is not None and tb is not None) else 0,
+        )
+        candidates.append((score, r))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def load_dialogue_map(path: Path) -> dict:
+    p = path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file dialogue_map: {p}")
+    data = json.loads(p.read_text(encoding="utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("dialogue_map.json phải là JSON object.")
+    scenes_by_id: dict[str, dict] = {}
+    for sc in (data.get("scenes") or []):
+        if isinstance(sc, dict) and sc.get("id"):
+            scenes_by_id[str(sc["id"])] = sc
+    lines: dict[int, dict] = {}
+    for k, v in (data.get("lines") or {}).items():
+        if isinstance(v, dict):
+            lines[int(k)] = v
+    return {"scenes": list(scenes_by_id.values()), "scenes_by_id": scenes_by_id, "lines": lines}
+
+
+def _match_pronoun_term(term: str, text: str) -> bool:
+    escaped = re.escape(term.strip())
+    pat = rf"(?<!\w){escaped}(?!\w){THIRD_PERSON_AFTER_RE}"
+    return bool(re.search(pat, text, re.I))
+
+
+def _map_vi_block_to_orig_indices(
+    vi_block: SrtBlock,
+    orig_blocks: list[SrtBlock] | None,
+) -> list[int]:
+    if not orig_blocks:
+        return [vi_block.index]
+    exact = [ob.index for ob in orig_blocks if ob.start_ms == vi_block.start_ms]
+    if exact:
+        return exact
+    overlapping = [
+        ob.index for ob in orig_blocks
+        if min(ob.end_ms, vi_block.end_ms) > max(ob.start_ms, vi_block.start_ms)
+    ]
+    return overlapping or [vi_block.index]
+
+
+def check_pronouns(
+    vi_blocks: list[SrtBlock],
+    dialogue_map: dict,
+    matrix: dict,
+    orig_blocks: list[SrtBlock] | None = None,
+) -> tuple[list[str], list[str], int]:
+    """Kiểm tra đại từ cấm, lệch số dòng 2 người và nhảy hệ xưng hô trong cùng cảnh.
+
+    Trả về (forbidden_hits, warnings, checked_turns).
+    """
+    forbidden_hits: list[str] = []
+    warnings: list[str] = []
+    checked = 0
+    scenes_by_id = dialogue_map.get("scenes_by_id") or {}
+    lines_map: dict[int, dict] = dialogue_map.get("lines") or {}
+    # Theo dõi tập (self, addr) đã xuất hiện theo (scene, from, to, mode) để bắt nhảy xưng hô
+    scene_registers: dict[tuple[str, str, str, str], list[tuple[int, str, str]]] = {}
+
+    for vb in vi_blocks:
+        orig_idxs = _map_vi_block_to_orig_indices(vb, orig_blocks)
+        entry = next((lines_map[i] for i in orig_idxs if i in lines_map), None)
+        if not entry:
+            continue
+        ref_idx = next((i for i in orig_idxs if i in lines_map), vb.index)
+        scene_id = str(entry.get("scene") or "")
+        scene = scenes_by_id.get(scene_id, {})
+        mode = str(entry.get("mode") or scene.get("mode") or "default").lower()
+
+        turns: list[tuple[str, str, str]] = []
+        raw_lines = [strip_tags(ln).strip() for ln in vb.text.split("\n") if strip_tags(ln).strip()]
+        has_reply = bool(entry.get("reply_from") and entry.get("reply_to"))
+
+        if has_reply:
+            if len(raw_lines) < 2:
+                warnings.append(
+                    f"Block {vb.index} (gốc #{ref_idx}): dialogue_map có 2 lượt nói nhưng phụ đề chỉ có {len(raw_lines)} dòng."
+                )
+                continue
+            if entry.get("from") and entry.get("to"):
+                turns.append((str(entry["from"]), str(entry["to"]), raw_lines[0]))
+            turns.append((str(entry["reply_from"]), str(entry["reply_to"]), raw_lines[1]))
+        elif entry.get("from") and entry.get("to"):
+            turns.append((str(entry["from"]), str(entry["to"]), " ".join(raw_lines)))
+
+        for fr, to, segment in turns:
+            rule = resolve_pronoun_rule(matrix, fr, to, mode=mode, block_idx=ref_idx)
+            if not rule:
+                continue
+            checked += 1
+            for pair in (rule.get("forbid") or []):
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    p_self, p_addr = str(pair[0]), str(pair[1])
+                    if _match_pronoun_term(p_self, segment) and _match_pronoun_term(p_addr, segment):
+                        forbidden_hits.append(
+                            f"Block {vb.index} (gốc #{ref_idx}, {fr}→{to} [{mode}]): "
+                            f"chứa cặp đại từ bị cấm ({p_self} – {p_addr}) :: {segment}"
+                        )
+                elif isinstance(pair, str) and _match_pronoun_term(pair, segment):
+                    forbidden_hits.append(
+                        f"Block {vb.index} (gốc #{ref_idx}, {fr}→{to} [{mode}]): "
+                        f"chứa đại từ bị cấm ({pair}) :: {segment}"
+                    )
+
+            allowed_self = [str(x) for x in (rule.get("self") or [])]
+            allowed_addr = [str(x) for x in (rule.get("addr") or [])]
+            s_hits = [w for w in allowed_self if _match_pronoun_term(w, segment)]
+            a_hits = [w for w in allowed_addr if _match_pronoun_term(w, segment)]
+            if s_hits and a_hits:
+                reg_key = (scene_id or f"b{ref_idx}", fr.upper(), to.upper(), mode)
+                sig = f"{s_hits[0].lower()}/{a_hits[0].lower()}"
+                scene_registers.setdefault(reg_key, []).append((vb.index, sig, segment))
+
+    # Bắt nhảy hệ xưng hô trong cùng 1 cảnh & cùng cặp (from, to, mode)
+    for (sc, fr, to, mode), obs in scene_registers.items():
+        sigs = sorted({sig for _, sig, _ in obs})
+        if len(sigs) >= 2:
+            sample = "; ".join(f"#{idx}:{sig}" for idx, sig, _ in obs[:4])
+            warnings.append(
+                f"Cảnh {sc} ({fr}→{to} [{mode}]): lẫn nhiều hệ xưng hô {sigs} ({sample})"
+            )
+
+    return forbidden_hits, warnings, checked
+
+
 def cmd_batch_dump(args: argparse.Namespace) -> int:
     srt_path = Path(args.srt).expanduser().resolve()
     if not srt_path.is_file():
@@ -431,6 +666,21 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
         return 1
     if args.batch < 1:
         print("Lỗi: --batch phải >= 1.", file=sys.stderr)
+        return 1
+
+    try:
+        dmap = load_dialogue_map(Path(args.dialogue_map)) if args.dialogue_map else None
+        matrix = (
+            load_pronoun_matrix(
+                Path(args.spec) if args.spec else None,
+                Path(args.season_spec) if args.season_spec else None,
+                Path(args.ep_spec) if args.ep_spec else None,
+            )
+            if (args.spec or args.season_spec or args.ep_spec)
+            else None
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Lỗi nạp dữ liệu xưng hô: {exc}", file=sys.stderr)
         return 1
 
     all_blocks, _, _ = read_srt(srt_path)
@@ -466,18 +716,99 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
             if len(fa) + 1 + len(fb) <= args.max_line * 2 + 6:
                 merge_starts.add(a.index)
 
-    batches = [blocks[i : i + args.batch] for i in range(0, len(blocks), args.batch)]
+    # Chia batch (ưu tiên cắt tại ranh giới cảnh gap >= 1500ms trong 75%..100% cuối batch)
+    batches: list[list[SrtBlock]] = []
+    start_pos = 0
+    while start_pos < len(blocks):
+        end_pos = min(len(blocks), start_pos + args.batch)
+        if end_pos < len(blocks) and args.prefer_scene_boundary and args.batch >= 8:
+            lo = start_pos + max(1, int(args.batch * 0.75))
+            best_split = end_pos
+            best_gap = -1
+            for cand in range(lo, end_pos + 1):
+                if 0 < cand < len(blocks):
+                    g = blocks[cand].start_ms - blocks[cand - 1].end_ms
+                    if g >= 1500 and g > best_gap:
+                        best_gap = g
+                        best_split = cand
+            end_pos = best_split
+        batches.append(blocks[start_pos:end_pos])
+        start_pos = end_pos
 
-    def render_batch(batch_idx: int, group: list[SrtBlock]) -> str:
+    scenes_by_id = dmap["scenes_by_id"] if dmap else {}
+    lines_map = dmap["lines"] if dmap else {}
+
+    def format_speaker_tag(b: SrtBlock) -> str:
+        entry = lines_map.get(b.index)
+        if not entry:
+            return ""
+        sc_id = str(entry.get("scene") or "")
+        sc = scenes_by_id.get(sc_id, {})
+        mode = str(entry.get("mode") or sc.get("mode") or "default").lower()
+        fr = str(entry.get("from") or "?")
+        to = str(entry.get("to") or "?")
+        tag_parts = [f"{sc_id} {mode}".strip(), f"{fr}→{to}"]
+        if matrix and fr != "?" and to != "?":
+            rule = resolve_pronoun_rule(matrix, fr, to, mode=mode, block_idx=b.index)
+            if rule:
+                s = "/".join(str(x) for x in (rule.get("self") or []))
+                a = "/".join(str(x) for x in (rule.get("addr") or []))
+                if s or a:
+                    tag_parts.append(f"xưng={s} gọi={a}")
+        if entry.get("reply_from") and entry.get("reply_to"):
+            tag_parts.append(f"đáp={entry['reply_from']}→{entry['reply_to']}")
+        return " | ".join(tag_parts)
+
+    def render_batch(batch_idx: int, group: list[SrtBlock], ctx_blocks: list[SrtBlock]) -> str:
         header = (
             f"# Batch {batch_idx}/{len(batches)} "
             f"(blocks {group[0].index}-{group[-1].index}, {len(group)} items, "
             f"skipped {skipped} music/credit)"
         )
         lines = [header]
-        prev_end: int | None = None
+
+        # Bảng rút gọn các cặp A→B xuất hiện trong batch này
+        if dmap and matrix:
+            active_rules: dict[tuple[str, str, str], dict] = {}
+            for b in group:
+                entry = lines_map.get(b.index)
+                if not entry:
+                    continue
+                sc = scenes_by_id.get(str(entry.get("scene") or ""), {})
+                mode = str(entry.get("mode") or sc.get("mode") or "default").lower()
+                for pf, pt in (
+                    (entry.get("from"), entry.get("to")),
+                    (entry.get("reply_from"), entry.get("reply_to")),
+                ):
+                    if pf and pt:
+                        rule = resolve_pronoun_rule(matrix, str(pf), str(pt), mode=mode, block_idx=b.index)
+                        if rule:
+                            active_rules[(str(pf).upper(), str(pt).upper(), mode)] = rule
+            if active_rules:
+                lines.append("# Active pronoun rules:")
+                for (fr, to, mode), rule in sorted(active_rules.items()):
+                    s = "/".join(str(x) for x in (rule.get("self") or []))
+                    a = "/".join(str(x) for x in (rule.get("addr") or []))
+                    fb = ", ".join(
+                        f"{p[0]}–{p[1]}" if isinstance(p, (list, tuple)) else str(p)
+                        for p in (rule.get("forbid") or [])
+                    )
+                    fb_str = f" | cấm: {fb}" if fb else ""
+                    lines.append(f"#   {fr}→{to} [{mode}]: tự xưng={s}, gọi={a}{fb_str}")
+
+        if ctx_blocks:
+            lines.append("# --- Ngữ cảnh gối đầu (chỉ đọc, không dịch lại) ---")
+            for cb in ctx_blocks:
+                ctext = " / ".join(ln.strip() for ln in cb.text.splitlines() if ln.strip())
+                stag = format_speaker_tag(cb)
+                stag_str = f" ({stag})" if stag else ""
+                lines.append(f"[CTX] {cb.index:04d}{stag_str} {ctext}")
+            lines.append("# --- Bắt đầu dịch ---")
+
+        prev_end: int | None = ctx_blocks[-1].end_ms if ctx_blocks else None
         for b in group:
-            gap_str = "---" if prev_end is None else f"{b.start_ms - prev_end}ms"
+            prev_gap = None if prev_end is None else (b.start_ms - prev_end)
+            gap_str = "---" if prev_gap is None else f"{prev_gap}ms"
             prev_end = b.end_ms
             compact_text = " / ".join(ln.strip() for ln in b.text.splitlines() if ln.strip())
             flags: list[str] = []
@@ -489,18 +820,28 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                 flags.append("dangling_next")
             if any(len(ln) > args.max_line for ln in strip_tags(b.text).splitlines()):
                 flags.append(f"len>{args.max_line}")
+            for rk in detect_pronoun_risks(b.text, prev_gap):
+                flags.append(f"risk:{rk}")
+            stag = format_speaker_tag(b)
+            stag_prefix = f"<{stag}> " if stag else ""
             suffix = f" | FLAGS: {','.join(flags)}" if flags else ""
             lines.append(
                 f"{b.index:04d} [{fmt_ms(b.start_ms)}-->{fmt_ms(b.end_ms)} gap={gap_str}] "
-                f"{compact_text}{suffix}"
+                f"{stag_prefix}{compact_text}{suffix}"
             )
         return "\n".join(lines) + "\n"
+
+    def get_ctx(batch_idx: int) -> list[SrtBlock]:
+        if args.context <= 0 or batch_idx <= 1:
+            return []
+        prev_group = batches[batch_idx - 2]
+        return prev_group[-args.context:]
 
     if args.batch_num is not None:
         if not (1 <= args.batch_num <= len(batches)):
             print(f"Lỗi: --batch-num phải nằm trong 1..{len(batches)}.", file=sys.stderr)
             return 1
-        print(render_batch(args.batch_num, batches[args.batch_num - 1]), end="")
+        print(render_batch(args.batch_num, batches[args.batch_num - 1], get_ctx(args.batch_num)), end="")
         return 0
 
     if args.out_dir:
@@ -509,7 +850,7 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
         print(f"Đã xuất {len(batches)} batch vào {out_dir} (bỏ qua {skipped} nhạc/credit):")
         for idx, group in enumerate(batches, start=1):
             out_file = out_dir / f"batch_{idx:02d}.txt"
-            out_file.write_text(render_batch(idx, group), encoding="utf-8")
+            out_file.write_text(render_batch(idx, group, get_ctx(idx)), encoding="utf-8")
             print(f"  {out_file.name}: block {group[0].index:04d}-{group[-1].index:04d} ({len(group)} dòng)")
         return 0
 
@@ -1575,10 +1916,11 @@ def cmd_audit(args: argparse.Namespace) -> int:
             + "; ".join(f"{a.index}->{b.index}" for a, b in dangling[:10])
         )
 
+    orig_blocks_cache: list[SrtBlock] | None = None
     sync_summary = ""
     if args.orig:
-        orig_blocks, _, _ = read_srt(Path(args.orig).expanduser().resolve())
-        orig_clean, _, _, _ = clean_blocks(orig_blocks)
+        orig_blocks_cache, _, _ = read_srt(Path(args.orig).expanduser().resolve())
+        orig_clean, _, _, _ = clean_blocks(orig_blocks_cache)
         if orig_clean:
             al = analyze_alignment(blocks, orig_clean)
             sync_summary = (
@@ -1638,7 +1980,32 @@ def cmd_audit(args: argparse.Namespace) -> int:
             if ref_start is not None and abs(ref_start) > 20:
                 warnings.append(f"Stream A/V trong MKV có start_time={ref_start:+d}ms.")
 
-    print(f"Audit: {vi_path.name} | {len(blocks)} block | 1..{len(blocks)} | size={vi_path.stat().st_size} B{sync_summary}")
+    pronoun_summary = ""
+    pronouns_path = getattr(args, "pronouns", None)
+    if pronouns_path:
+        spec_p = getattr(args, "spec", None)
+        season_p = getattr(args, "season_spec", None)
+        ep_p = getattr(args, "ep_spec", None)
+        if not (spec_p or season_p or ep_p):
+            errors.append("Khi truyền --pronouns cần ít nhất một file --spec / --season-spec / --ep-spec.")
+        else:
+            try:
+                dmap = load_dialogue_map(Path(pronouns_path))
+                matrix = load_pronoun_matrix(
+                    Path(spec_p) if spec_p else None,
+                    Path(season_p) if season_p else None,
+                    Path(ep_p) if ep_p else None,
+                )
+                forbid_hits, p_warns, checked_turns = check_pronouns(blocks, dmap, matrix, orig_blocks_cache)
+                pronoun_summary = f" | pronouns: {checked_turns} lượt, {len(forbid_hits)} cấm"
+                strict_p = getattr(args, "strict_pronouns", False)
+                for h in forbid_hits:
+                    (errors if strict_p else warnings).append(h)
+                warnings.extend(p_warns)
+            except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+                errors.append(f"Lỗi kiểm tra xưng hô (--pronouns): {exc}")
+
+    print(f"Audit: {vi_path.name} | {len(blocks)} block | 1..{len(blocks)} | size={vi_path.stat().st_size} B{sync_summary}{pronoun_summary}")
     for w in warnings:
         print(f"  [WARN] {w}")
     for e in errors:
@@ -1675,6 +2042,13 @@ def build_parser() -> argparse.ArgumentParser:
     pbd.add_argument("--max-gap", type=int, default=600)
     pbd.add_argument("--max-dur", type=int, default=7000)
     pbd.add_argument("--include-non-dialogue", action="store_true", help="Giữ cả block nhạc thuần/credit")
+    pbd.add_argument("--no-scene-boundary", dest="prefer_scene_boundary", action="store_false", help="Không ưu tiên cắt batch tại ranh giới cảnh")
+    pbd.set_defaults(prefer_scene_boundary=True)
+    pbd.add_argument("--context", type=int, default=0, help="Số block cuối batch trước in dạng [CTX] gối đầu (mặc định: 0)")
+    pbd.add_argument("--dialogue-map", help="File dialogue_map.json để gắn nhãn cảnh & Speaker→Listener vào từng dòng")
+    pbd.add_argument("--spec", help="File đặc tả show.spec.md có khối ```pronoun-matrix")
+    pbd.add_argument("--season-spec", help="File đặc tả season.spec.md (ghi đè show)")
+    pbd.add_argument("--ep-spec", help="File đặc tả E<YY>.spec.md (ghi đè season & show)")
     pbd.set_defaults(func=cmd_batch_dump)
 
     pw = sub.add_parser("wrap", help="Gộp câu ngắn về 1 dòng và cân lại dòng > max-line (mặc định 42).")
@@ -1749,6 +2123,11 @@ def build_parser() -> argparse.ArgumentParser:
     pa.add_argument("--orig", help="File .srt gốc để đối chiếu đồng bộ toàn tập")
     pa.add_argument("--mkv", help="File .mkv để kiểm tra tổng độ dài & start_time stream")
     pa.add_argument("--strict-sync", action="store_true", help="Đổi các cảnh báo lệch đồng bộ thành [FAIL]")
+    pa.add_argument("--pronouns", help="File dialogue_map.json để kiểm tra xưng hô theo cặp có hướng")
+    pa.add_argument("--spec", help="File đặc tả show.spec.md có khối ```pronoun-matrix")
+    pa.add_argument("--season-spec", help="File đặc tả season.spec.md (ghi đè show)")
+    pa.add_argument("--ep-spec", help="File đặc tả E<YY>.spec.md (ghi đè season & show)")
+    pa.add_argument("--strict-pronouns", action="store_true", help="Đổi lỗi đại từ bị cấm thành [FAIL]")
     pa.set_defaults(func=cmd_audit)
 
     return p

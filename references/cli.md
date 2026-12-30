@@ -43,12 +43,17 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 | `--gap-threshold MS` | `1500` | Ngưỡng khoảng nghỉ (ms) để bắt buộc chụp ngay khi bật `--smart` |
 | `--dense-step N` | `5` | Bước nhảy trong cùng cảnh thoại dồn dập khi bật `--smart` |
 | `--keyframes-only` | *(tắt)* | Thêm `-skip_frame nokey` giúp seek nhanh hơn trên MKV nặng (có thể lệch `±1–2s`) |
+| `--sample-ratio 0-0.9` | `0.35` | Vị trí lấy mẫu trong thời lượng block (mặc định `35%`; `0` = đúng `start_time`) |
+| `--focus-pronouns` | *(tắt)* | Khi bật `--smart`, bắt buộc chụp thêm block 2 người, danh xưng, thoại ngoài hình `<i>` |
+| `--scene-gap MS` | `2000` | Ngưỡng khoảng nghỉ (ms) để gom `scenes` trong `frames_map.json` |
+| `--verify-scenes` | *(tắt)* | Phóng cận exact-seek (tắt `--keyframes-only`, `480px`, `ratio=0.40`, lưới `3x3`) cho các cảnh rủi ro xưng hô |
+| `--scene-ids LIST` | *(tất cả)* | Giới hạn danh sách cảnh cho `--verify-scenes` (VD: `S04,S11`) |
 
 ### Đặt tên file & mã thoát
 
-- Chế độ lưới (`--grid 4x4`): lưu `grid_XXXX_YYYY.jpg` (tự xóa tile lẻ nếu ghép toàn bộ thành công và không đặt `--keep-frames`).
+- Chế độ lưới (`--grid 4x4`): lưu `grid_XXXX_YYYY.jpg` (chế độ `--verify-scenes` lưu `zoom_XXXX_YYYY.jpg` và giữ nguyên lưới cũ).
 - Chế độ ảnh lẻ (không có `--grid`): lưu `frame_XXXX.jpg`.
-- **Manifest `frames_map.json`:** luôn được xuất trong `--out-dir`, ánh xạ `file → blocks` / `timestamps` (tự hợp nhất thay vì ghi đè khi chạy phóng cận `--start-block`/`--end-block`) để mỗi batch `≤ 100` block mở đúng ảnh lưới cần xem.
+- **Manifest `frames_map.json`:** luôn được xuất trong `--out-dir`, gồm danh sách `scenes` (`id`, `start_block`, `end_block`, `risk_blocks`) và ánh xạ `file → blocks` / `timestamps` (tự hợp nhất thay vì ghi đè khi chạy phóng cận hoặc `--verify-scenes`).
 - Mã thoát: `0` khi tạo được ít nhất 1 ảnh (hoặc 1 lưới); `1` khi thiếu `ffmpeg`, thiếu file đầu vào, không còn block sau lọc, hoặc toàn bộ frame/lưới lỗi.
 - Khi chạy phóng cận theo khoảng (`--start-block` hoặc `--end-block`), script **tự giữ nguyên** ảnh `grid_*.jpg` / `frame_*.jpg` cũ trong thư mục đầu ra (chỉ ghi đè đúng tên file trùng nếu có).
 - Nếu không tìm thấy font hệ thống cho nhãn `drawtext`, script in cảnh báo và vẫn tạo ảnh lưới không có nhãn.
@@ -96,13 +101,13 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" inspect "<srt>" [--max-li
 
 Báo cáo: BOM/LF đơn, block nhạc thuần (`♪`), nhạc trộn thoại, credit phụ đề, dòng `> max-line`, câu ngắn `<= max-line` bị ngắt dòng, cặp nghi ngờ ghép câu (cùng người nói, khoảng nghỉ `<= max-gap` ms, tổng thời lượng `<= max-dur` ms), và cặp nghi ngờ lệch ranh giới câu.
 
-### `batch-dump` — Xuất batch gọn `≤ 100` block kèm cờ nghi ngờ
+### `batch-dump` — Xuất batch gọn `≤ 100` block kèm cảnh, ngữ cảnh gối đầu & nhãn `A → B`
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"]
 ```
 
-Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, xuất từng dòng dạng `0012 [00:01:02,100-->00:01:04,200 gap=170ms] ... | FLAGS: unfinished,merge_next`. Dùng `--out-dir` để ghi `batch_01.txt`, `batch_02.txt`... hoặc `--batch-num K` để in thẳng 1 batch ra stdout.
+Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in bảng `# Active pronoun rules:` và gắn nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng.
 
 ### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu (đơn hoặc hàng loạt)
 
@@ -186,7 +191,34 @@ Lấy mẫu rải đều các cửa sổ âm thanh (`-vn`, chỉ giải mã audi
 ### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--max-line 42] [--orig "<eng_srt>"] [--mkv "<mkv>"] [--strict-sync]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--max-line 42] [--orig "<eng_srt>"] [--mkv "<mkv>"] [--strict-sync] [--pronouns "<dialogue_map.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"] [--strict-pronouns]
+```
+
+#### Schema khối ```` ```pronoun-matrix ```` trong đặc tả 3 lớp
+
+```json
+{
+  "characters": {
+    "COLIN": {"name": "Colin Glass", "gender": "M", "age": 46, "role": "CIA officer"}
+  },
+  "rules": [
+    {"from": "COLIN", "to": "BILL", "mode": "default", "self": ["tôi"], "addr": ["anh", "Bill"], "forbid": [["anh", "em"]]}
+  ]
+}
+```
+
+Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu tiên `from_block`/`to_block` và `mode` khớp chính xác trước `default`).
+
+#### Schema `dialogue_map.json` (Lượt 6A)
+
+```json
+{
+  "scenes": [{"id": "S04", "start_block": 155, "end_block": 172, "mode": "public", "present": ["PETER", "NIKKI"]}],
+  "lines": {
+    "619": {"scene": "S16", "from": "COLIN", "to": "TONI", "reply_from": "TONI", "reply_to": "JOANNE"},
+    "654": {"scene": "S17", "from": "COLIN", "to": "BILL"}
+  }
+}
 ```
 
 - **Lỗi `[FAIL]` (mã thoát `1`):**
@@ -197,7 +229,8 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--m
   - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
   - Sub cuối vượt quá độ dài `--mkv` hơn `2s`.
   - Khi bật `--strict-sync` kèm `--orig`: block gốc bị sót không chồng thời gian, block Việt mồ côi, độ lệch trung vị `>= 150ms`, hoặc trôi dần quý đầu → quý cuối `>= 300ms`.
-- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, hoặc cảnh báo đồng bộ so với `--orig` (khi không bật `--strict-sync`).
+  - Khi bật `--strict-pronouns` kèm `--pronouns`: phát hiện cặp đại từ bị cấm (`forbid`, tự bỏ qua đại từ ngôi 3 kiểu `anh ấy`, `em trai`).
+- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, cảnh báo đồng bộ so với `--orig`, lẫn nhiều hệ xưng hô trong cùng cảnh (`scene` + `from→to` + `mode`), lệch số dòng `reply_from`/`reply_to`, hoặc đại từ cấm khi chưa bật `--strict-pronouns`.
 
 ---
 

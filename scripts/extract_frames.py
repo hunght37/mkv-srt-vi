@@ -29,6 +29,10 @@ CREDIT_RE = re.compile(
     re.I,
 )
 GRID_RE = re.compile(r"^(\d+)x(\d+)$", re.I)
+PRONOUN_RISK_TITLE_RE = re.compile(
+    r"\b(?:mr|mrs|ms|dr|prof|sir|ma['’]am|boss|dad|mom|mommy|mother|father|son|daughter|honey|babe|partner|chief|captain|detective|judge|your\s+honor|officer|sarge|agent|director|senator|general)\b\.?",
+    re.I,
+)
 
 FONT_CANDIDATES = (
     "C:/Windows/Fonts/consola.ttf",
@@ -164,15 +168,59 @@ def parse_srt(srt_path: Path) -> list[SubtitleBlock]:
     return blocks
 
 
+def fmt_ffmpeg_ts(ms: int) -> str:
+    ms = max(0, int(round(ms)))
+    h, rem = divmod(ms, 3_600_000)
+    m, rem = divmod(rem, 60_000)
+    s, ms = divmod(rem, 1_000)
+    return f"{h:02d}:{m:02d}:{s:02d}.{ms:03d}"
+
+
+def compute_sample_time(block: SubtitleBlock, sample_ratio: float = 0.35) -> str:
+    """Tính mốc lấy frame trong block để tránh trúng frame chuyển cảnh ở sát start_time."""
+    if sample_ratio <= 0.0 or block.end_ms <= block.start_ms:
+        return block.start_time
+    dur = block.end_ms - block.start_ms
+    if dur < 300:
+        return block.start_time
+    offset = min(max(120, int(round(dur * sample_ratio))), 1500)
+    offset = min(offset, dur - 80)
+    if offset <= 0:
+        return block.start_time
+    return fmt_ffmpeg_ts(block.start_ms + offset)
+
+
+def is_multi_speaker_block(text: str) -> bool:
+    plain = re.sub(r"</?i>", "", text).strip()
+    lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    if len(lines) >= 2 and sum(1 for ln in lines if ln.startswith("-")) >= 2:
+        return True
+    return bool(re.match(r"^(?:both|all)\s*:", plain, re.I))
+
+
+def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> list[str]:
+    risks: list[str] = []
+    plain = re.sub(r"</?i>", "", text).strip()
+    if is_multi_speaker_block(text):
+        risks.append("multi_speaker")
+    if PRONOUN_RISK_TITLE_RE.search(plain):
+        risks.append("title_cue")
+    if "<i>" in text and (prev_gap_ms is None or prev_gap_ms >= 1200):
+        risks.append("italic_offscreen")
+    return risks
+
+
 def select_smart_blocks(
     blocks: list[SubtitleBlock],
     gap_threshold_ms: int = 1500,
     dense_step: int = 5,
+    focus_pronouns: bool = False,
 ) -> list[SubtitleBlock]:
-    """Chọn mốc chụp thông minh theo khoảng lặng chuyển cảnh.
+    """Chọn mốc chụp thông minh theo khoảng lặng chuyển cảnh và điểm rủi ro xưng hô.
 
     - Luôn chụp block đầu tiên.
     - Bắt buộc chụp ngay khi khoảng nghỉ từ block trước >= gap_threshold_ms.
+    - Khi bật focus_pronouns, bắt buộc chụp thêm các block đa nhân vật / danh xưng / ngoài hình.
     - Trong cùng cảnh thoại dồn dập, giãn thưa theo dense_step để tránh ô trùng lặp.
     """
     if not blocks:
@@ -182,10 +230,42 @@ def select_smart_blocks(
     for prev, cur in zip(blocks, blocks[1:]):
         gap_ms = cur.start_ms - prev.end_ms
         since_last += 1
-        if gap_ms >= gap_threshold_ms or since_last >= dense_step:
+        force = gap_ms >= gap_threshold_ms or since_last >= dense_step
+        if not force and focus_pronouns and detect_block_pronoun_risks(cur.text, gap_ms):
+            force = True
+        if force:
             selected.append(cur)
             since_last = 0
     return selected
+
+
+def build_scenes(blocks: list[SubtitleBlock], scene_gap_ms: int = 2000) -> list[dict]:
+    """Gom nhóm block thoại thành danh sách cảnh sơ bộ theo khoảng nghỉ >= scene_gap_ms."""
+    if not blocks:
+        return []
+    groups: list[list[tuple[SubtitleBlock, int | None]]] = [[(blocks[0], None)]]
+    for prev, cur in zip(blocks, blocks[1:]):
+        gap_ms = cur.start_ms - prev.end_ms
+        if gap_ms >= scene_gap_ms:
+            groups.append([(cur, gap_ms)])
+        else:
+            groups[-1].append((cur, gap_ms))
+
+    scenes: list[dict] = []
+    for idx, grp in enumerate(groups, start=1):
+        risk_blocks = [
+            b.index for b, g in grp if detect_block_pronoun_risks(b.text, g)
+        ]
+        scenes.append({
+            "id": f"S{idx:02d}",
+            "start_block": grp[0][0].index,
+            "end_block": grp[-1][0].index,
+            "start_time": grp[0][0].start_time,
+            "end_time": fmt_ffmpeg_ts(grp[-1][0].end_ms),
+            "count": len(grp),
+            "risk_blocks": risk_blocks,
+        })
+    return scenes
 
 
 def is_non_dialogue(text: str) -> bool:
@@ -235,8 +315,10 @@ def extract_frame(
     label: str | None,
     font_file: str | None,
     keyframes_only: bool = False,
+    seek_time: str | None = None,
 ) -> tuple[bool, str]:
-    """Chụp 1 frame JPEG nhẹ tại mốc block.start_time bằng ffmpeg."""
+    """Chụp 1 frame JPEG nhẹ tại mốc seek_time (hoặc block.start_time) bằng ffmpeg."""
+    ts = seek_time or block.start_time
     def run_once(use_nokey: bool) -> subprocess.CompletedProcess[str]:
         cmd = [
             ffmpeg_bin,
@@ -248,7 +330,7 @@ def extract_frame(
             "-threads",
             "1",
             "-ss",
-            block.start_time,
+            ts,
         ]
         if use_nokey:
             cmd.extend(["-skip_frame", "nokey"])
@@ -447,6 +529,35 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Thêm -skip_frame nokey khi giải mã MKV nặng để seek nhanh hơn (có thể lệch ±1-2s)",
     )
+    parser.add_argument(
+        "--sample-ratio",
+        type=float,
+        default=0.35,
+        metavar="0-0.9",
+        help="Vị trí lấy mẫu trong thời lượng block (mặc định: 0.35; 0 = đúng start_time)",
+    )
+    parser.add_argument(
+        "--focus-pronouns",
+        action="store_true",
+        help="Trong --smart, bắt buộc chụp thêm block 2 người, danh xưng, thoại ngoài hình <i>",
+    )
+    parser.add_argument(
+        "--scene-gap",
+        type=positive_int,
+        default=2000,
+        metavar="MS",
+        help="Ngưỡng khoảng nghỉ (ms) để gom scenes trong frames_map.json (mặc định: 2000)",
+    )
+    parser.add_argument(
+        "--verify-scenes",
+        action="store_true",
+        help="Chụp phóng cận exact-seek (tắt keyframes-only, 480px) cho các block rủi ro xưng hô",
+    )
+    parser.add_argument(
+        "--scene-ids",
+        default=None,
+        help="Chỉ định danh sách cảnh cho --verify-scenes (VD: S04,S11)",
+    )
     return parser
 
 
@@ -458,6 +569,7 @@ def write_frames_manifest(
     smart: bool,
     keyframes_only: bool,
     new_entries: list[dict],
+    scenes: list[dict] | None = None,
 ) -> Path:
     """Ghi (hoặc hợp nhất khi zoom partial) manifest frames_map.json ánh xạ ảnh -> block."""
     manifest_path = output_dir / "frames_map.json"
@@ -467,6 +579,7 @@ def write_frames_manifest(
         "grid": f"{grid[0]}x{grid[1]}" if grid else None,
         "smart": smart,
         "keyframes_only": keyframes_only,
+        "scenes": scenes or [],
         "sheets": [],
         "frames": [],
     }
@@ -476,6 +589,8 @@ def write_frames_manifest(
             if isinstance(existing, dict):
                 data["sheets"] = list(existing.get("sheets") or [])
                 data["frames"] = list(existing.get("frames") or [])
+                if existing.get("scenes") and not scenes:
+                    data["scenes"] = list(existing["scenes"])
                 if existing.get("grid"):
                     data["grid"] = existing["grid"]
         except json.JSONDecodeError:
@@ -514,6 +629,9 @@ def main() -> int:
     if args.start_block and args.end_block and args.end_block < args.start_block:
         print("Lỗi: --end-block phải >= --start-block.", file=sys.stderr)
         return 1
+    if not (0.0 <= args.sample_ratio <= 0.9):
+        print("Lỗi: --sample-ratio phải nằm trong [0.0, 0.9].", file=sys.stderr)
+        return 1
 
     all_blocks = parse_srt(srt_path)
     if not all_blocks:
@@ -532,11 +650,29 @@ def main() -> int:
         filtered = [b for b in filtered if not is_non_dialogue(b.text)]
         skipped_non_dialogue = before - len(filtered)
 
-    if args.smart:
+    scenes = build_scenes(filtered, scene_gap_ms=args.scene_gap)
+    effective_keyframes = False if args.verify_scenes else args.keyframes_only
+    effective_ratio = 0.40 if (args.verify_scenes and args.sample_ratio == 0.35) else args.sample_ratio
+
+    if args.verify_scenes:
+        wanted_ids = {
+            s.strip().upper() for s in (args.scene_ids or "").split(",") if s.strip()
+        }
+        risk_set: set[int] = set()
+        for sc in scenes:
+            if wanted_ids and sc["id"] not in wanted_ids:
+                continue
+            if sc["risk_blocks"]:
+                risk_set.update(sc["risk_blocks"])
+            elif wanted_ids:
+                risk_set.update(b.index for b in filtered if sc["start_block"] <= b.index <= sc["end_block"])
+        selected = [b for b in filtered if b.index in risk_set]
+    elif args.smart:
         selected = select_smart_blocks(
             filtered,
             gap_threshold_ms=args.gap_threshold,
             dense_step=args.dense_step,
+            focus_pronouns=args.focus_pronouns,
         )
     else:
         selected = filtered[::step]
@@ -550,14 +686,14 @@ def main() -> int:
         else (Path.cwd() / "temp_frames").resolve()
     )
     output_dir.mkdir(parents=True, exist_ok=True)
-    is_partial = args.start_block is not None or args.end_block is not None
+    is_partial = (args.start_block is not None) or (args.end_block is not None) or args.verify_scenes
     if is_partial:
-        print("Chế độ trích xuất theo khoảng block: giữ nguyên ảnh cũ trong thư mục đầu ra.")
+        print("Chế độ trích xuất cục bộ / verify-scenes: giữ nguyên ảnh cũ trong thư mục đầu ra.")
     else:
         clean_stale_outputs(output_dir)
 
-    grid: tuple[int, int] | None = args.grid
-    width = args.width if args.width is not None else (320 if grid else 640)
+    grid: tuple[int, int] | None = args.grid if args.grid is not None else ((3, 3) if args.verify_scenes else None)
+    width = args.width if args.width is not None else (480 if args.verify_scenes else (320 if grid else 640))
     font_file = find_font_file() if (grid and not args.no_label) else None
     if grid and not args.no_label and not font_file:
         print("Cảnh báo: Không tìm thấy font hệ thống, ảnh lưới sẽ không có nhãn text.", file=sys.stderr)
@@ -566,25 +702,28 @@ def main() -> int:
     print(f"SRT: {srt_path}")
     extra = f" | bỏ qua nhạc/credit={skipped_non_dialogue}" if skipped_non_dialogue else ""
     mode_info = f" | grid={grid[0]}x{grid[1]}" if grid else ""
-    sel_info = (
-        f"smart(gap>={args.gap_threshold}ms, dense={args.dense_step})"
-        if args.smart
-        else f"step={step}"
-    )
-    kf_info = " | keyframes-only" if args.keyframes_only else ""
+    if args.verify_scenes:
+        sel_info = f"verify-scenes(exact, ratio={effective_ratio:.2f})"
+    elif args.smart:
+        fp = ", focus-pronouns" if args.focus_pronouns else ""
+        sel_info = f"smart(gap>={args.gap_threshold}ms, dense={args.dense_step}{fp}, ratio={effective_ratio:.2f})"
+    else:
+        sel_info = f"step={step}(ratio={effective_ratio:.2f})"
+    kf_info = " | keyframes-only" if effective_keyframes else ""
     print(
-        f"Tổng số block: {len(all_blocks)}{extra} | {sel_info}{kf_info} | "
+        f"Tổng số block: {len(all_blocks)}{extra} | scenes={len(scenes)} | {sel_info}{kf_info} | "
         f"width={width}px | workers={args.workers}{mode_info} | Cần trích xuất: {len(selected)}"
     )
     print(f"Thư mục đầu ra: {output_dir}")
 
-    results_by_pos: dict[int, tuple[SubtitleBlock, Path, bool, str]] = {}
+    results_by_pos: dict[int, tuple[SubtitleBlock, Path, bool, str, str]] = {}
     with ThreadPoolExecutor(max_workers=args.workers) as pool:
         future_map = {}
         for pos, block in enumerate(selected):
             frame_name = f"frame_{block.index:04d}.jpg"
             frame_path = output_dir / frame_name
-            label = f"#{block.index:04d} {block.start_time[:8]}" if (grid and not args.no_label) else None
+            seek_ts = compute_sample_time(block, effective_ratio)
+            label = f"#{block.index:04d} {seek_ts[:8]}" if (grid and not args.no_label) else None
             fut = pool.submit(
                 extract_frame,
                 ffmpeg_bin,
@@ -595,33 +734,34 @@ def main() -> int:
                 args.quality,
                 label,
                 font_file,
-                args.keyframes_only,
+                effective_keyframes,
+                seek_ts,
             )
-            future_map[fut] = (pos, block, frame_path)
+            future_map[fut] = (pos, block, frame_path, seek_ts)
 
         for fut in as_completed(future_map):
-            pos, block, frame_path = future_map[fut]
+            pos, block, frame_path, seek_ts = future_map[fut]
             ok, err = fut.result()
-            results_by_pos[pos] = (block, frame_path, ok, err)
+            results_by_pos[pos] = (block, frame_path, ok, err, seek_ts)
 
-    succeeded_items: list[tuple[SubtitleBlock, Path]] = []
+    succeeded_items: list[tuple[SubtitleBlock, Path, str]] = []
     failed = 0
     for pos in range(len(selected)):
-        block, frame_path, ok, err = results_by_pos[pos]
+        block, frame_path, ok, err, seek_ts = results_by_pos[pos]
         if ok:
-            succeeded_items.append((block, frame_path))
+            succeeded_items.append((block, frame_path, seek_ts))
             if not grid:
                 preview = " | ".join(line.strip() for line in block.text.splitlines() if line.strip())
                 if len(preview) > 60:
                     preview = preview[:57] + "..."
                 print(
                     f"[{pos + 1}/{len(selected)}] Block {block.index:04d} "
-                    f"@ {block.start_time} -> {frame_path.name} :: {preview}"
+                    f"@ {seek_ts} -> {frame_path.name} :: {preview}"
                 )
         else:
             failed += 1
             print(
-                f"[{pos + 1}/{len(selected)}] Lỗi ở block {block.index:04d} @ {block.start_time}: {err}",
+                f"[{pos + 1}/{len(selected)}] Lỗi ở block {block.index:04d} @ {seek_ts}: {err}",
                 file=sys.stderr,
             )
 
@@ -630,6 +770,7 @@ def main() -> int:
         return 1
 
     elapsed = time.perf_counter() - t0
+    manifest_scenes = None if (args.start_block or args.end_block or args.verify_scenes) else scenes
 
     if grid:
         cols, rows = grid
@@ -638,15 +779,16 @@ def main() -> int:
         sheets_fail = 0
         created_sheets: list[Path] = []
         sheet_entries: list[dict] = []
+        prefix = "zoom" if args.verify_scenes else "grid"
         for start in range(0, len(succeeded_items), per_sheet):
             group = succeeded_items[start : start + per_sheet]
             first_idx = group[0][0].index
             last_idx = group[-1][0].index
-            sheet_name = f"grid_{first_idx:04d}_{last_idx:04d}.jpg"
+            sheet_name = f"{prefix}_{first_idx:04d}_{last_idx:04d}.jpg"
             sheet_path = output_dir / sheet_name
             ok, err = build_grid_sheet(
                 ffmpeg_bin,
-                [p for _, p in group],
+                [p for _, p, _ in group],
                 cols,
                 rows,
                 sheet_path,
@@ -657,25 +799,26 @@ def main() -> int:
                 created_sheets.append(sheet_path)
                 sheet_entries.append({
                     "file": sheet_name,
-                    "blocks": [b.index for b, _ in group],
+                    "blocks": [b.index for b, _, _ in group],
                     "start_block": first_idx,
                     "end_block": last_idx,
-                    "timestamps": [b.start_time for b, _ in group],
+                    "timestamps": [st for _, _, st in group],
+                    "verified": args.verify_scenes,
                 })
-                ids = ", ".join(f"{b.index:04d}" for b, _ in group)
+                ids = ", ".join(f"{b.index:04d}" for b, _, _ in group)
                 print(f"[Grid {sheets_ok}] {sheet_name} ({len(group)} ảnh) :: {ids}")
             else:
                 sheets_fail += 1
                 print(f"[Grid lỗi] {sheet_name}: {err}", file=sys.stderr)
 
         if not args.keep_frames and sheets_ok > 0 and sheets_fail == 0:
-            for _, frame_path in succeeded_items:
+            for _, frame_path, _ in succeeded_items:
                 if frame_path.is_file():
                     frame_path.unlink()
 
         if sheet_entries:
             manifest_path = write_frames_manifest(
-                output_dir, is_partial, "grid", grid, args.smart, args.keyframes_only, sheet_entries
+                output_dir, is_partial, "grid", grid, args.smart, effective_keyframes, sheet_entries, manifest_scenes
             )
             print(f"Manifest: {manifest_path}")
 
@@ -689,14 +832,14 @@ def main() -> int:
         return 0 if sheets_ok > 0 else 1
 
     frame_entries = [
-        {"file": p.name, "block": b.index, "timestamp": b.start_time}
-        for b, p in succeeded_items
+        {"file": p.name, "block": b.index, "timestamp": st}
+        for b, p, st in succeeded_items
     ]
     manifest_path = write_frames_manifest(
-        output_dir, is_partial, "frames", None, args.smart, args.keyframes_only, frame_entries
+        output_dir, is_partial, "frames", None, args.smart, effective_keyframes, frame_entries, manifest_scenes
     )
     print(f"Manifest: {manifest_path}")
-    total_bytes = sum(p.stat().st_size for _, p in succeeded_items)
+    total_bytes = sum(p.stat().st_size for _, p, _ in succeeded_items)
     print(
         f"Hoàn tất: {len(succeeded_items)} ảnh thành công ({total_bytes // 1024} KB), "
         f"{failed} ảnh lỗi ({elapsed:.1f}s)."

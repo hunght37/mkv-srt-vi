@@ -1172,5 +1172,259 @@ class SyncProtectionTests(unittest.TestCase):
             self.assertEqual(data_dr["verdict"], "DRIFTING")
 
 
+class PronounAccuracyTests(unittest.TestCase):
+    def test_pronoun_matrix_3layer_inheritance_and_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            show = d / "show.spec.md"
+            season = d / "season.spec.md"
+            ep = d / "E12.spec.md"
+
+            show.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "MICHAEL": {"name": "Michael Price", "gender": "M", "age": 48},
+                        "OLIVIA": {"name": "Olivia Siffre", "gender": "F", "age": 27},
+                    },
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "default", "self": ["tôi"], "addr": ["cô"], "forbid": [["anh", "em"]]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            season.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {"TONI": {"name": "Toni Napier", "gender": "F", "age": 35}},
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "private", "self": ["tôi"], "addr": ["cô"], "forbid": [["anh", "em"]]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            ep.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "private", "from_block": 10, "to_block": 20, "self": ["anh"], "addr": ["em"], "forbid": [["tôi", "cô"]]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+
+            matrix = srt_tool.load_pronoun_matrix(show, season, ep)
+            self.assertEqual(set(matrix["characters"].keys()), {"MICHAEL", "OLIVIA", "TONI"})
+            # Block 5 -> default show rule
+            r5 = srt_tool.resolve_pronoun_rule(matrix, "MICHAEL", "OLIVIA", mode="default", block_idx=5)
+            self.assertEqual(r5["self"], ["tôi"])
+            # Block 5 private -> season rule
+            r5p = srt_tool.resolve_pronoun_rule(matrix, "MICHAEL", "OLIVIA", mode="private", block_idx=5)
+            self.assertEqual(r5p["self"], ["tôi"])
+            # Block 15 private -> episode override rule!
+            r15p = srt_tool.resolve_pronoun_rule(matrix, "MICHAEL", "OLIVIA", mode="private", block_idx=15)
+            self.assertEqual(r15p["self"], ["anh"])
+
+    def test_audit_pronouns_catches_forbid_drift_reply_mismatch_and_ignores_third_person(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "rules": [
+                        {"from": "COLIN", "to": "BILL", "mode": "default", "self": ["tôi"], "addr": ["anh", "Bill"], "forbid": [["anh", "em"]]},
+                        {"from": "COLIN", "to": "TONI", "mode": "default", "self": ["anh"], "addr": ["em"], "forbid": [["tôi", "cô"]]},
+                        {"from": "TONI", "to": "JOANNE", "mode": "default", "self": ["tôi"], "addr": ["bà"], "forbid": ["anh"]},
+                        {"from": "AMY", "to": "MICHAEL", "mode": "public", "self": ["tôi"], "addr": ["anh"], "forbid": [["em", "anh"]]},
+                        {"from": "AMY", "to": "MICHAEL", "mode": "private", "self": ["em"], "addr": ["anh"], "forbid": [["tôi", "anh"]]},
+                    ]
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            orig = d / "ep.eng.srt"
+            orig.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,500\r\nI'm not leaving without her.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:05,000\r\n- What did you do?\r\n- He came to kill you.\r\n\r\n"
+                "3\r\n00:00:06,000 --> 00:00:08,000\r\nHe knows you.\r\n\r\n"
+                "4\r\n00:00:09,000 --> 00:00:11,000\r\nWait for me.\r\n\r\n"
+                "5\r\n00:00:12,000 --> 00:00:14,000\r\nTell me now.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            vi_bad = d / "bad.vi.srt"
+            vi_bad.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,500\r\nAnh không đi nếu thiếu em.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:05,000\r\n- Em làm cái quái gì vậy?\r\n- Hắn tới đây giết anh.\r\n\r\n"
+                "3\r\n00:00:06,000 --> 00:00:08,000\r\nAnh ấy biết em mà.\r\n\r\n"
+                "4\r\n00:00:09,000 --> 00:00:11,000\r\nTôi chờ anh đấy.\r\n\r\n"
+                "5\r\n00:00:12,000 --> 00:00:14,000\r\nEm nói anh nghe đi.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap = d / "dialogue_map.json"
+            dmap.write_text(json.dumps({
+                "scenes": [
+                    {"id": "S01", "start_block": 1, "end_block": 3, "mode": "default"},
+                    {"id": "S02", "start_block": 4, "end_block": 4, "mode": "public"},
+                    {"id": "S03", "start_block": 5, "end_block": 5, "mode": "private"},
+                ],
+                "lines": {
+                    "1": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "2": {"scene": "S01", "from": "COLIN", "to": "TONI", "reply_from": "TONI", "reply_to": "JOANNE"},
+                    "3": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "4": {"scene": "S02", "from": "AMY", "to": "MICHAEL"},
+                    "5": {"scene": "S03", "from": "AMY", "to": "MICHAEL"},
+                },
+            }), encoding="utf-8")
+
+            res = run_cli(
+                SRT_TOOL_PATH, "audit", str(vi_bad),
+                "--orig", str(orig),
+                "--pronouns", str(dmap),
+                "--spec", str(spec),
+                "--strict-pronouns",
+            )
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("Block 1", res.stdout)
+            self.assertIn("COLIN→BILL", res.stdout)
+            self.assertIn("TONI→JOANNE", res.stdout)
+            # Third-person "Anh ấy biết em mà." must NOT be flagged!
+            self.assertNotIn("Block 3", res.stdout)
+            # Public/private modes valid -> blocks 4 & 5 must NOT be flagged!
+            self.assertNotIn("Block 4", res.stdout)
+            self.assertNotIn("Block 5", res.stdout)
+
+            # Register drift inside the same scene (tôi/Bill vs tôi/anh)
+            vi_drift = d / "drift_reg.vi.srt"
+            vi_drift.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,500\r\nTôi không đi đâu, Bill.\r\n\r\n"
+                "2\r\n00:00:06,000 --> 00:00:08,000\r\nTôi tin anh mà.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap_drift = d / "dmap_drift.json"
+            dmap_drift.write_text(json.dumps({
+                "scenes": [{"id": "S01", "mode": "default"}],
+                "lines": {
+                    "1": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "3": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                },
+            }), encoding="utf-8")
+            res_dr = run_cli(
+                SRT_TOOL_PATH, "audit", str(vi_drift),
+                "--orig", str(orig),
+                "--pronouns", str(dmap_drift),
+                "--spec", str(spec),
+            )
+            self.assertEqual(res_dr.returncode, 0, res_dr.stdout)
+            self.assertIn("lẫn nhiều hệ xưng hô", res_dr.stdout)
+
+    def test_batch_dump_scene_boundary_context_and_speaker_tags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            # 10 blocks: big gap 3000ms between block 7 and 8 (inside 75%..100% of --batch 8)
+            rows = []
+            t = 1000
+            for idx in range(1, 11):
+                if idx == 8:
+                    t += 3000
+                text = "<i>Who is there?</i>" if idx == 8 else f"Yes, sir line {idx}." if idx == 2 else f"Line {idx}."
+                rows.append(f"{idx}\r\n{srt_tool.fmt_ms(t)} --> {srt_tool.fmt_ms(t + 1000)}\r\n{text}\r\n")
+                t += 1100
+            eng.write_text("\r\n".join(rows) + "\r\n", encoding="utf-8", newline="")
+
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "rules": [{"from": "COLIN", "to": "NIKKI", "mode": "public", "self": ["tôi"], "addr": ["sếp"], "forbid": [["anh", "em"]]}]
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            dmap = d / "dialogue_map.json"
+            dmap.write_text(json.dumps({
+                "scenes": [{"id": "S01", "mode": "public"}, {"id": "S02", "mode": "default"}],
+                "lines": {"2": {"scene": "S01", "from": "COLIN", "to": "NIKKI"}},
+            }), encoding="utf-8")
+
+            bdir = d / "batches"
+            res = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "8", "--context", "2",
+                "--dialogue-map", str(dmap), "--spec", str(spec),
+                "--out-dir", str(bdir),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            b1 = (bdir / "batch_01.txt").read_text(encoding="utf-8")
+            b2 = (bdir / "batch_02.txt").read_text(encoding="utf-8")
+            # Scene boundary cut at block 7 instead of block 8!
+            self.assertIn("blocks 1-7", b1)
+            self.assertIn("# Active pronoun rules:", b1)
+            self.assertIn("xưng=tôi gọi=sếp", b1)
+            self.assertIn("risk:title_cue", b1)
+            # Batch 2 has 2 [CTX] lines from batch 1 (blocks 6 & 7) and flags italic_offscreen on block 8!
+            self.assertIn("blocks 8-10", b2)
+            self.assertIn("[CTX] 0006", b2)
+            self.assertIn("[CTX] 0007", b2)
+            self.assertIn("risk:italic_offscreen", b2)
+
+    def test_extract_frames_sample_ratio_focus_pronouns_and_scenes(self):
+        b1 = extract_frames.SubtitleBlock(1, "00:00:01.000", "Hello.", 1000, 3000)
+        self.assertEqual(extract_frames.compute_sample_time(b1, 0.35), "00:00:01.700")
+        self.assertEqual(extract_frames.compute_sample_time(b1, 0.0), "00:00:01.000")
+        b_short = extract_frames.SubtitleBlock(2, "00:00:04.000", "Hi.", 4000, 4200)
+        self.assertEqual(extract_frames.compute_sample_time(b_short, 0.35), "00:00:04.000")
+
+        blocks = [
+            extract_frames.SubtitleBlock(1, "00:00:01.000", "Hey.", 1000, 1500),
+            extract_frames.SubtitleBlock(2, "00:00:01.600", "Yes, boss.", 1600, 2100),  # title_cue -> forced!
+            extract_frames.SubtitleBlock(3, "00:00:02.200", "- Go!\n- Wait!", 2200, 2700),  # multi_speaker -> forced!
+            extract_frames.SubtitleBlock(4, "00:00:05.000", "<i>Phone call.</i>", 5000, 6000),  # gap=2300ms -> scene 2 + italic
+        ]
+        chosen = extract_frames.select_smart_blocks(blocks, gap_threshold_ms=1500, dense_step=10, focus_pronouns=True)
+        self.assertEqual([b.index for b in chosen], [1, 2, 3, 4])
+
+        scenes = extract_frames.build_scenes(blocks, scene_gap_ms=2000)
+        self.assertEqual(len(scenes), 2)
+        self.assertEqual(scenes[0]["id"], "S01")
+        self.assertEqual(scenes[0]["risk_blocks"], [2, 3])
+        self.assertEqual(scenes[1]["id"], "S02")
+        self.assertEqual(scenes[1]["risk_blocks"], [4])
+
+    @unittest.skipUnless(HAS_FFMPEG, "Cần ffmpeg để test --verify-scenes")
+    def test_verify_scenes_creates_zoom_grid_and_preserves_overview(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub = d / "ep.srt"
+            sub.write_text(
+                "1\r\n00:00:00,200 --> 00:00:00,800\r\nHello.\r\n\r\n"
+                "2\r\n00:00:01,000 --> 00:00:01,800\r\nYes, sir.\r\n\r\n"
+                "3\r\n00:00:02,000 --> 00:00:02,800\r\n- Go.\n- Stay.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            mkv = d / "ep.mkv"
+            make_synthetic_mkv_with_subs(mkv, [(sub, "eng", "English", 1, 0)])
+            out_dir = d / "frames"
+
+            r1 = run_cli(
+                EXTRACT_FRAMES_PATH, str(mkv), str(sub),
+                "--smart", "--focus-pronouns", "--grid", "2x2",
+                "--out-dir", str(out_dir),
+            )
+            self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
+            self.assertTrue((out_dir / "grid_0001_0003.jpg").is_file())
+
+            r2 = run_cli(
+                EXTRACT_FRAMES_PATH, str(mkv), str(sub),
+                "--verify-scenes", "--out-dir", str(out_dir),
+            )
+            self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+            self.assertTrue((out_dir / "grid_0001_0003.jpg").is_file(), "Phải giữ nguyên lưới overview")
+            zooms = list(out_dir.glob("zoom_*.jpg"))
+            self.assertEqual(len(zooms), 1)
+            manifest = json.loads((out_dir / "frames_map.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["scenes"]), 1)
+            self.assertEqual(manifest["scenes"][0]["risk_blocks"], [2, 3])
+            self.assertTrue(any(s.get("verified") for s in manifest["sheets"]))
+
+
 if __name__ == "__main__":
     unittest.main()
