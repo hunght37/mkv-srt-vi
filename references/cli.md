@@ -48,6 +48,7 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 | `--scene-gap MS` | `2000` | Ngưỡng khoảng nghỉ (ms) để gom `scenes` trong `frames_map.json` |
 | `--verify-scenes` | *(tắt)* | Phóng cận exact-seek (tắt `--keyframes-only`, `480px`, `ratio=0.40`, lưới `3x3`) cho các cảnh rủi ro xưng hô |
 | `--scene-ids LIST` | *(tất cả)* | Giới hạn danh sách cảnh cho `--verify-scenes` (VD: `S04,S11`) |
+| `--shots FILE` | *(tắt)* | File `shot_cuts.json` từ `srt_tool.py shot-cuts` để tách cảnh & chụp ngay sau cú cắt máy thật |
 
 ### Đặt tên file & mã thoát
 
@@ -104,10 +105,10 @@ Báo cáo: BOM/LF đơn, block nhạc thuần (`♪`), nhạc trộn thoại, cr
 ### `batch-dump` — Xuất batch gọn `≤ 100` block kèm cảnh, ngữ cảnh gối đầu & nhãn `A → B`
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--memory "<memory.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"]
 ```
 
-Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in bảng `# Active pronoun rules:` và gắn nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng.
+Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--memory`, in thêm `# Discourse Memory (TTA):` để giữ mạch & giọng nhân vật giữa các tập. Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in bảng `# Active pronoun rules:` và gắn nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng.
 
 ### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu (đơn hoặc hàng loạt)
 
@@ -131,7 +132,7 @@ In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo m�
 ### `build` — Lắp bản dịch JSON đúng timestamp gốc (hỗ trợ `merge` / `split` / `rebalance`)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10] [--allow-time-overflow]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10] [--allow-time-overflow] [--shots "<shot_cuts.json>" [--snap-shots] [--snap-2frame]]
 ```
 
 - **Ràng buộc chống lệch:**
@@ -180,13 +181,37 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" shift "<srt>" [--offset-m
 
 Công thức đổi FPS: `t_mới = t_cũ × (from_fps / to_fps) + offset_ms` (kẹp `>= 0ms`, xuất UTF-8 CRLF không BOM, đánh số `1..N`).
 
+### `shot-cuts` — Phát hiện cú cắt camera thật (chuẩn Netflix)
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" shot-cuts "<mkv>" [--threshold 0.35] [--fps-sample 6] [--out "<shot_cuts.json>"]
+```
+
+Quét video thu nhỏ `160px` (`-an`, mặc định `6 fps`) để xuất `shot_cuts.json` chứa `fps`, `frame_ms` và mảng `cuts_ms`. Dùng kèm `extract_frames.py --shots` hoặc `build --shots --snap-shots --snap-2frame` (cờ tùy chọn).
+
+### `qc` — Quét SubMQM tự động phục vụ lượt Reflect & Refine
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" qc "<vi_srt>" [--orig "<eng_srt>"] [--spec "<show>"] [--season-spec "<season>"] [--ep-spec "<ep>"] [--max-cps 22] [--min-dur-ms 833] [--out "<qc_flags.json>"] [--json]
+```
+
+Bắt `HIGH_CPS`, `TOO_SHORT` (`< 20 frame @ 24fps`), `TYPO_SOURCE` (từ khối ```` ```glossary ````), `CALQUE_STYLE`, `ASCII_LEAK`, và `GLOSSARY_MISS` (từ bảng `` `EN` → `VI` `` trong 3 lớp spec hoặc khối ```` ```glossary ```` JSON `{"terms": {...}, "typos": {...}}`).
+
+### `memory-update` — Rolling Discourse Memory (TTA)
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" memory-update "<memory.json>" [--summary "..."] [--vi-srt "<vi.srt>"] [--orig "<eng.srt>"] [--dialogue-map "<map.json>"] [--terms-added "..."] [--max-samples 3]
+```
+
+Cập nhật tóm tắt tập gần nhất, 5 câu cuối, thuật ngữ mới và câu mẫu giọng điệu từng nhân vật để truyền qua `batch-dump --memory`.
+
 ### `sync-check` — Kiểm tra lệch / trôi phụ đề so với audio trong `.mkv`
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" sync-check "<mkv>" "<srt>" [--samples 8] [--window-sec 45] [--max-offset 3000] [--step-ms 100] [--noise -28] [--min-dur 0.10] [--workers N] [--json]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" sync-check "<mkv>" "<srt>" [--method onset|silence] [--samples 8] [--window-sec 45] [--max-offset 3000] [--step-ms 100] [--noise -28] [--min-dur 0.10] [--workers N] [--json]
 ```
 
-Lấy mẫu rải đều các cửa sổ âm thanh (`-vn`, chỉ giải mã audio bằng `ffmpeg silencedetect` song song) để đo tỷ lệ thời lượng phụ đề khớp vùng có tiếng ở độ lệch `0ms` so với `±max-offset`. Phân loại: `OK` (mã `0`), `SHIFTED` (lệch hằng số, gợi ý lệnh `shift`), `DRIFTING` (đầu vs cuối phim lệch ngược nhau — nghi sai FPS/bản release), hoặc `LENGTH_MISMATCH` (phụ đề vượt quá độ dài video).
+Mặc định dùng **`--method onset`**: lọc dải tần giọng nói **`300–3400 Hz`** (`aresample=8000`), kết hợp biên bậc **Haar (`after - before` ~240ms)** tại mốc **`start_ms`** và **Youden's J** trên mặt nạ tiếng nói (cắt `200ms` cuối câu) để loại bỏ báo giả do nhạc nền trầm, âm tiết nhấn giữa câu và đuôi phụ đề dài. Dùng `--method silence` để quay về chế độ `silencedetect` nhị phân.
 
 ### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
 

@@ -1125,7 +1125,7 @@ class SyncProtectionTests(unittest.TestCase):
                 args = argparse.Namespace(
                     mkv=str(mkv), srt=str(srt), samples=6, window_sec=20,
                     max_offset=2500, step_ms=100, noise=-28, min_dur=0.1,
-                    workers=1, json=True,
+                    workers=1, method="silence", json=True,
                 )
 
                 def fake_silences(_ff, _m, ws, we, _n, _d):
@@ -1424,6 +1424,229 @@ class PronounAccuracyTests(unittest.TestCase):
             self.assertEqual(len(manifest["scenes"]), 1)
             self.assertEqual(manifest["scenes"][0]["risk_blocks"], [2, 3])
             self.assertTrue(any(s.get("verified") for s in manifest["sheets"]))
+
+
+class GroupAAlgorithmsTests(unittest.TestCase):
+    def test_a1_knuth_plass_avoids_splitting_compounds_and_dangling_words(self):
+        # Đúng điểm giữa chuỗi rơi vào giữa cụm "ngoại giao" -> DP phải dời điểm ngắt ra ngoài
+        s_comp = "Chúng tôi đang chuẩn bị hồ sơ ngoại giao rất quan trọng cho cuộc họp."
+        br = srt_tool.knuth_plass_break_2lines(s_comp, max_line=42)
+        lines = br.split("\n")
+        self.assertEqual(len(lines), 2)
+        for ln in lines:
+            self.assertLessEqual(len(ln), 42)
+        self.assertTrue(
+            "ngoại giao" in lines[0] or "ngoại giao" in lines[1],
+            f"Không được tách gãy 'ngoại giao': {br!r}",
+        )
+
+        # Không được để hư từ "của" đứng cuối dòng 1
+        s_dang = "Tôi cần tìm toàn bộ tập hồ sơ bí mật của ông ấy trước tối nay."
+        br2 = srt_tool.knuth_plass_break_2lines(s_dang, max_line=42)
+        l1, l2 = br2.split("\n")
+        self.assertLessEqual(len(l1), 42)
+        self.assertLessEqual(len(l2), 42)
+        self.assertNotEqual(l1.split()[-1].lower(), "của", f"Không được rớt hư từ cuối dòng 1: {br2!r}")
+
+        # Cụm bảo vệ tùy chỉnh từ --compound-dict
+        with tempfile.TemporaryDirectory() as tmp:
+            cd = Path(tmp) / "compounds.json"
+            cd.write_text(json.dumps(["mật lệnh đặc biệt"]), encoding="utf-8")
+            extra = srt_tool.load_extra_compounds(cd)
+            s_extra = "Họ vừa nhận được bản mật lệnh đặc biệt gửi từ trụ sở lúc sáng."
+            br3 = srt_tool.knuth_plass_break_2lines(s_extra, max_line=42, extra_compounds=extra)
+            p1, p2 = br3.split("\n")
+            self.assertTrue("mật lệnh đặc biệt" in p1 or "mật lệnh đặc biệt" in p2, repr(br3))
+
+        # Ưu tiên kim tự tháp ngược (len(L1) <= len(L2)) khi không có dấu câu/từ ghép cản trở
+        s_pyr = "Hôm nay trời mát mẻ dễ chịu thực sự thích hợp đi dạo quanh hồ"
+        br4 = srt_tool.knuth_plass_break_2lines(s_pyr, max_line=42)
+        a1, a2 = br4.split("\n")
+        self.assertLessEqual(len(a1), len(a2) + 3, f"Không ưu tiên bottom-heavy: {br4!r}")
+
+    def test_a2_glossary_loader_and_submqm_qc(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            show = d / "show.spec.md"
+            ep = d / "E01.spec.md"
+            show.write_text(
+                "## Thuật ngữ & tên riêng quy ước\n"
+                "- `Deputy Chief` → `Phó trưởng trạm` / `sếp`\n\n"
+                "```glossary\n"
+                + json.dumps({
+                    "terms": {"asset": ["nguồn tin", "cộng sự"]},
+                    "typos": {"Colin's": "Colin"},
+                }, ensure_ascii=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            ep.write_text(
+                "```glossary\n"
+                + json.dumps({"terms": {"asset": ["nội gián"]}}, ensure_ascii=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            terms, typos = srt_tool.load_glossary_and_typos(show, None, ep)
+            self.assertEqual(terms["Deputy Chief"], ["Phó trưởng trạm", "sếp"])
+            self.assertEqual(terms["asset"], ["nội gián"])
+            self.assertEqual(typos["Colin's"], "Colin")
+
+            orig = d / "ep.eng.srt"
+            orig.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,000\r\nWe lost the asset tonight.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:03,600\r\nStop right there immediately.\r\n\r\n"
+                "3\r\n00:00:05,000 --> 00:00:07,000\r\nCall me.\r\n\r\n"
+                "4\r\n00:00:08,000 --> 00:00:10,000\r\nLeave it.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            vi = d / "ep.vi.srt"
+            vi.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,000\r\nChúng ta mất người của Colin's rồi.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:03,600\r\nDừng ngay lập tức lại đây!\r\n\r\n"
+                "3\r\n00:00:05,000 --> 00:00:07,000\r\nĐó là lý do tại sao tôi tới.\r\n\r\n"
+                "4\r\n00:00:08,000 --> 00:00:10,000\r\nWe should leave right now.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            qc_out = d / "qc_flags.json"
+            res = run_cli(
+                SRT_TOOL_PATH, "qc", str(vi),
+                "--orig", str(orig),
+                "--spec", str(show),
+                "--ep-spec", str(ep),
+                "--out", str(qc_out),
+                "--json",
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            data = json.loads(qc_out.read_text(encoding="utf-8"))
+            self.assertEqual(data["flagged_blocks"], 4)
+            counts = data["counts"]
+            self.assertGreaterEqual(counts.get("GLOSSARY_MISS", 0), 1)
+            self.assertGreaterEqual(counts.get("TYPO_SOURCE", 0), 1)
+            self.assertGreaterEqual(counts.get("HIGH_CPS", 0), 1)
+            self.assertGreaterEqual(counts.get("TOO_SHORT", 0), 1)
+            self.assertGreaterEqual(counts.get("CALQUE_STYLE", 0), 1)
+            self.assertGreaterEqual(counts.get("ASCII_LEAK", 0), 1)
+
+    def test_a3_shot_snapping_and_extract_frames_cuts(self):
+        # 23.976fps => 1 frame ~41.7ms, 2 frame ~83ms, 11 frame ~459ms
+        blocks = [
+            srt_tool.SrtBlock(1, 1200, 2900, "Câu một."),
+            srt_tool.SrtBlock(2, 2940, 4800, "Câu hai."),  # gap = 40ms < 2f (83ms)
+            srt_tool.SrtBlock(3, 5200, 6800, "Câu ba."),   # cách cut 5000ms = 200ms (trong 1..11f)
+        ]
+        cuts = [1000, 3000, 5000]
+        snapped, n_snap, n_gap = srt_tool.snap_blocks_to_shots(
+            blocks, cuts, fps=23.976, snap_shots=True, snap_2frame=True
+        )
+        self.assertGreaterEqual(n_snap, 1)
+        self.assertGreaterEqual(n_gap, 1)
+        # B1 start snapped to cut 1000ms; B3 start snapped to cut 5000ms
+        self.assertEqual(snapped[0].start_ms, 1000)
+        self.assertEqual(snapped[2].start_ms, 5000)
+        # No overlaps and gap B1->B2 >= 2 frame (83ms)
+        self.assertGreaterEqual(snapped[1].start_ms - snapped[0].end_ms, 83)
+        self.assertGreaterEqual(snapped[2].start_ms - snapped[1].end_ms, 83)
+
+        # extract_frames respects shot_cuts_ms even when gap_ms == 100ms
+        ef_blocks = [
+            extract_frames.SubtitleBlock(1, "00:00:01.000", "A.", 1000, 1500),
+            extract_frames.SubtitleBlock(2, "00:00:01.600", "B.", 1600, 2100),  # gap 100ms, cut at 1550
+            extract_frames.SubtitleBlock(3, "00:00:02.200", "C.", 2200, 2700),
+        ]
+        scenes = extract_frames.build_scenes(ef_blocks, scene_gap_ms=2000, shot_cuts_ms=[1550])
+        self.assertEqual(len(scenes), 2)
+        chosen = extract_frames.select_smart_blocks(
+            ef_blocks, gap_threshold_ms=1500, dense_step=10, shot_cuts_ms=[1550]
+        )
+        self.assertEqual([b.index for b in chosen], [1, 2])
+
+    def test_a4_onset_envelope_cross_correlation_peaks_at_true_offset(self):
+        import array as _array
+        import math as _math
+
+        sr = 8000
+        dur_s = 12
+        pcm = _array.array("h", [0] * (sr * dur_s))
+        # Đặt các xung tiếng nói 1kHz (trong dải 300-3400Hz) bắt đầu ở 2.6s, 5.6s, 8.6s
+        true_starts_ms = [2600, 5600, 8600]
+        for st_ms in true_starts_ms:
+            start_i = int(st_ms * sr / 1000)
+            for j in range(int(0.8 * sr)):
+                if start_i + j < len(pcm):
+                    pcm[start_i + j] = int(12000 * _math.sin(2.0 * _math.pi * 1000.0 * j / sr))
+        env = srt_tool.compute_onset_envelope(pcm.tobytes(), sample_rate=sr, frame_ms=20)
+        self.assertGreater(len(env), 100)
+
+        # Case 1: phụ đề khớp đúng (+0ms)
+        sub_ok = [srt_tool.SrtBlock(i + 1, st, st + 800, "Hi.") for i, st in enumerate(true_starts_ms)]
+        offs = list(range(-1200, 1201, 100))
+        best_ok = max(offs, key=lambda o: srt_tool.score_onset_offset(sub_ok, env, o, 0, dur_s * 1000)[0])
+        self.assertLessEqual(abs(best_ok), 100, f"Offset khớp đúng phải ~0ms, nhận {best_ok}ms")
+
+        # Case 2: phụ đề sớm hơn tiếng 600ms -> best offset phải ~+600ms
+        sub_early = [srt_tool.SrtBlock(i + 1, st - 600, st + 200, "Hi.") for i, st in enumerate(true_starts_ms)]
+        best_early = max(offs, key=lambda o: srt_tool.score_onset_offset(sub_early, env, o, 0, dur_s * 1000)[0])
+        self.assertLessEqual(abs(best_early - 600), 100, f"Mong đợi ~+600ms, nhận {best_early}ms")
+
+    def test_a5_memory_update_and_batch_dump_injection(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mem = d / "memory.json"
+            vi = d / "ep.vi.srt"
+            vi.write_text(
+                "1\r\n00:00:01,000 --> 00:00:03,000\r\nTôi không tin chuyện này đâu.\r\n\r\n"
+                "2\r\n00:00:04,000 --> 00:00:06,000\r\nĐi thôi, đừng đứng đó nữa.\r\n\r\n"
+                "3\r\n00:00:07,000 --> 00:00:09,000\r\nCứ giao việc này cho tôi.\r\n\r\n"
+                "4\r\n00:00:10,000 --> 00:00:12,000\r\nĐã rõ, sẽ không có sai sót.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            orig = d / "ep.eng.srt"
+            orig.write_text(
+                "1\r\n00:00:01,000 --> 00:00:03,000\r\nI don't buy this.\r\n\r\n"
+                "2\r\n00:00:04,000 --> 00:00:06,000\r\nLet's go, don't stand there.\r\n\r\n"
+                "3\r\n00:00:07,000 --> 00:00:09,000\r\nLeave it to me.\r\n\r\n"
+                "4\r\n00:00:10,000 --> 00:00:12,000\r\nCopy, no mistakes.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap = d / "dialogue_map.json"
+            dmap.write_text(json.dumps({
+                "scenes": [{"id": "S01", "mode": "default"}],
+                "lines": {
+                    "1": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "2": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "3": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                    "4": {"scene": "S01", "from": "COLIN", "to": "BILL"},
+                },
+            }), encoding="utf-8")
+
+            r_mem = run_cli(
+                SRT_TOOL_PATH, "memory-update", str(mem),
+                "--summary", "Colin và Bill vừa thoát khỏi vụ phục kích.",
+                "--vi-srt", str(vi),
+                "--orig", str(orig),
+                "--dialogue-map", str(dmap),
+                "--terms-added", "Red Vault,Darkline",
+                "--max-samples", "2",
+            )
+            self.assertEqual(r_mem.returncode, 0, r_mem.stderr)
+            mdata = json.loads(mem.read_text(encoding="utf-8"))
+            self.assertEqual(mdata["episode_count"], 1)
+            self.assertIn("phục kích", mdata["recent_summary"])
+            self.assertEqual(len(mdata["last_lines"]), 4)
+            self.assertEqual(len(mdata["style_samples"]["COLIN"]), 2)
+            self.assertEqual(mdata["terms_delta"], ["Red Vault", "Darkline"])
+
+            r_bd = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(orig),
+                "--batch", "10", "--batch-num", "1", "--memory", str(mem),
+            )
+            self.assertEqual(r_bd.returncode, 0, r_bd.stderr)
+            self.assertIn("# Discourse Memory (TTA):", r_bd.stdout)
+            self.assertIn("phục kích", r_bd.stdout)
 
 
 if __name__ == "__main__":

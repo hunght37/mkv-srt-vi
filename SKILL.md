@@ -110,7 +110,8 @@ Mẫu bảng xưng hô đã khóa (dùng chung cho cả 3 lớp):
 4. **Tên riêng & thuật ngữ:** giữ nguyên tên riêng, địa danh, mật danh, thuật ngữ đặc thù chưa có bản dịch Việt phổ biến.
 5. **Quy trình 2 lượt cho file dài (`> 100` block) để chống nhầm vai vế:**
    - **Lượt 6A — Khóa `dialogue_map.json` (chưa dịch chữ nào):** Dựa vào `frames_map.json` (`scenes` + lưới `grid_*.jpg` + ảnh phóng cận `zoom_*.jpg`), gán `mode` cảnh (`public`/`private`/`flashback`/`hostile`) và cặp `from → to` (kèm `reply_from → reply_to` nếu block 2 người).
-   - **Lượt 6B — Dịch batch `≤ 100` block theo ranh giới cảnh:** Chạy `batch-dump --context 5 --dialogue-map "<dialogue_map.json>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>"` để mỗi batch mang sẵn bảng cặp `A → B` đang hoạt động, 5 dòng `[CTX]` gối đầu từ batch trước và nhãn `<Sxx mode | A→B | xưng=... gọi=...>` ngay trên câu thoại gốc.
+   - **Lượt 6B — Dịch batch `≤ 100` block theo ranh giới cảnh:** Chạy `batch-dump --context 5 --dialogue-map "<dialogue_map.json>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>" [--memory "<memory.json>"]` để mỗi batch mang sẵn bảng cặp `A → B` đang hoạt động, 5 dòng `[CTX]` gối đầu từ batch trước và nhãn `<Sxx mode | A→B | xưng=... gọi=...>` ngay trên câu thoại gốc.
+   - **Lượt 6C — Phản biện SubMQM (Reflect & Refine):** Sau khi `build`, chạy `srt_tool.py qc "<out_vi_srt>" --orig "<eng_srt>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>"` để bắt lệch glossary, tên lỗi gốc (`typo_map`), văn dịch cứng (*calque*), `HIGH_CPS > 22`, câu `< 833ms`, sót tiếng Anh — **chỉ đọc lại & trau chuốt đúng các block bị gắn cờ**.
 
 ### Bước 7: Lưu file, kiểm tra đối chiếu và dọn dẹp
 
@@ -119,14 +120,17 @@ Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [referenc
 | Lệnh con | Công dụng chính |
 | --- | --- |
 | `extract-srt` | Tách track tiếng Anh thường từ `.mkv` (`--list` xem track; từ chối SDH/forced; cảnh báo `start_time` lệch) |
-| `sync-check` | Kiểm tra nhanh `.srt` có bị lệch hằng số / trôi FPS so với audio trong `.mkv` |
+| `sync-check` | Kiểm tra lệch/trôi so với audio (`--method onset` lọc dải thoại `300–3400Hz`, hoặc `silence`) |
 | `shift` | Dịch mốc thời gian (`--offset-ms`) hoặc đổi hệ số FPS (`--from-fps` / `--to-fps`) |
+| `shot-cuts` | Phát hiện cú cắt camera thật (tùy chọn) để phân cảnh & snap chuẩn Netflix |
 | `inspect` | Quét nhạc/credit, cặp câu cắt vụn, lệch ranh giới câu và dòng `> 42` ký tự |
-| `batch-dump` | Xuất batch `≤ 100` theo ranh giới cảnh, `[CTX]` gối đầu, cờ `risk:*` & nhãn `A→B` |
+| `batch-dump` | Xuất batch `≤ 100` theo ranh giới cảnh, `[CTX]`, `--memory` TTA, cờ `risk:*` & nhãn `A→B` |
 | `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` (đơn hoặc `--ranges` hàng loạt) |
-| `build` | Ghép JSON bản dịch đúng mốc gốc (`merge`/`split`/`rebalance`, `--mkv`, `--spec`, chống lệch/chồng lấn) |
+| `build` | Ghép JSON bản dịch (`merge`/`split`/`rebalance`, `--mkv`, `--spec`, tùy chọn `--shots --snap-shots --snap-2frame`) |
+| `qc` | Quét SubMQM tự động (glossary, typo gốc, calque, CPS, câu quá ngắn, sót EN) phục vụ Reflect |
+| `memory-update` | Cập nhật `memory.json` (Rolling Discourse Memory / TTA) sau mỗi tập trong mùa |
 | `clean` | Lọc nhạc/credit, tách dòng nhạc trộn và đánh số `1..N` |
-| `wrap` | Gộp câu ngắn `≤ 42` ký tự về 1 dòng và cân lại dòng dài (hỗ trợ `--spec`/`--terms`) |
+| `wrap` | Cân dòng **Knuth–Plass DP** (bảo vệ từ ghép tiếng Việt & cụm từ `--spec`, ưu tiên *bottom-heavy*) |
 | `audit` | Kiểm tra bắt buộc cuối cùng (`--orig`, `--mkv`, `--pronouns` + `--spec`/`--season-spec`/`--ep-spec`) |
 
 1. Lưu `<tên_gốc>.vi.srt` (UTF-8, CRLF, không BOM) **cùng thư mục với file `.srt` gốc**.

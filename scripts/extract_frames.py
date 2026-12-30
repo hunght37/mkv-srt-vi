@@ -210,16 +210,23 @@ def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> lis
     return risks
 
 
+def _has_cut_between(prev_end_ms: int, cur_start_ms: int, shot_cuts_ms: list[int] | None) -> bool:
+    if not shot_cuts_ms:
+        return False
+    return any(prev_end_ms - 150 <= c <= cur_start_ms + 200 for c in shot_cuts_ms)
+
+
 def select_smart_blocks(
     blocks: list[SubtitleBlock],
     gap_threshold_ms: int = 1500,
     dense_step: int = 5,
     focus_pronouns: bool = False,
+    shot_cuts_ms: list[int] | None = None,
 ) -> list[SubtitleBlock]:
-    """Chọn mốc chụp thông minh theo khoảng lặng chuyển cảnh và điểm rủi ro xưng hô.
+    """Chọn mốc chụp thông minh theo khoảng lặng chuyển cảnh, cú cắt máy và điểm rủi ro xưng hô.
 
     - Luôn chụp block đầu tiên.
-    - Bắt buộc chụp ngay khi khoảng nghỉ từ block trước >= gap_threshold_ms.
+    - Bắt buộc chụp ngay khi khoảng nghỉ >= gap_threshold_ms hoặc có cú cắt cảnh thật (--shots).
     - Khi bật focus_pronouns, bắt buộc chụp thêm các block đa nhân vật / danh xưng / ngoài hình.
     - Trong cùng cảnh thoại dồn dập, giãn thưa theo dense_step để tránh ô trùng lặp.
     """
@@ -231,6 +238,8 @@ def select_smart_blocks(
         gap_ms = cur.start_ms - prev.end_ms
         since_last += 1
         force = gap_ms >= gap_threshold_ms or since_last >= dense_step
+        if not force and shot_cuts_ms and _has_cut_between(prev.end_ms, cur.start_ms, shot_cuts_ms):
+            force = True
         if not force and focus_pronouns and detect_block_pronoun_risks(cur.text, gap_ms):
             force = True
         if force:
@@ -239,14 +248,18 @@ def select_smart_blocks(
     return selected
 
 
-def build_scenes(blocks: list[SubtitleBlock], scene_gap_ms: int = 2000) -> list[dict]:
-    """Gom nhóm block thoại thành danh sách cảnh sơ bộ theo khoảng nghỉ >= scene_gap_ms."""
+def build_scenes(
+    blocks: list[SubtitleBlock],
+    scene_gap_ms: int = 2000,
+    shot_cuts_ms: list[int] | None = None,
+) -> list[dict]:
+    """Gom nhóm block thoại thành danh sách cảnh theo khoảng nghỉ >= scene_gap_ms (hoặc cú cắt máy --shots)."""
     if not blocks:
         return []
     groups: list[list[tuple[SubtitleBlock, int | None]]] = [[(blocks[0], None)]]
     for prev, cur in zip(blocks, blocks[1:]):
         gap_ms = cur.start_ms - prev.end_ms
-        if gap_ms >= scene_gap_ms:
+        if gap_ms >= scene_gap_ms or _has_cut_between(prev.end_ms, cur.start_ms, shot_cuts_ms):
             groups.append([(cur, gap_ms)])
         else:
             groups[-1].append((cur, gap_ms))
@@ -558,6 +571,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Chỉ định danh sách cảnh cho --verify-scenes (VD: S04,S11)",
     )
+    parser.add_argument(
+        "--shots",
+        default=None,
+        help="File shot_cuts.json từ `srt_tool.py shot-cuts` để tách cảnh & chụp sau cú cắt thật",
+    )
     return parser
 
 
@@ -650,7 +668,15 @@ def main() -> int:
         filtered = [b for b in filtered if not is_non_dialogue(b.text)]
         skipped_non_dialogue = before - len(filtered)
 
-    scenes = build_scenes(filtered, scene_gap_ms=args.scene_gap)
+    shot_cuts_ms: list[int] | None = None
+    if args.shots:
+        sp = Path(args.shots).expanduser().resolve()
+        if not sp.is_file():
+            print(f"Lỗi: Không tìm thấy file --shots: {sp}", file=sys.stderr)
+            return 1
+        shot_cuts_ms = [int(c) for c in (json.loads(sp.read_text(encoding="utf-8-sig")).get("cuts_ms") or [])]
+
+    scenes = build_scenes(filtered, scene_gap_ms=args.scene_gap, shot_cuts_ms=shot_cuts_ms)
     effective_keyframes = False if args.verify_scenes else args.keyframes_only
     effective_ratio = 0.40 if (args.verify_scenes and args.sample_ratio == 0.35) else args.sample_ratio
 
@@ -673,6 +699,7 @@ def main() -> int:
             gap_threshold_ms=args.gap_threshold,
             dense_step=args.dense_step,
             focus_pronouns=args.focus_pronouns,
+            shot_cuts_ms=shot_cuts_ms,
         )
     else:
         selected = filtered[::step]

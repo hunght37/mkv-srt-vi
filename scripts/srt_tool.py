@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import argparse
+import array
 import bisect
 import json
+import math
 import os
 import re
 import shutil
@@ -49,6 +51,53 @@ BREAK_WORDS = frozenset({
     "của", "tại", "trong", "với", "về", "cho", "từ", "lúc", "trước", "sau",
     "thì", "đã", "sẽ", "mới", "vẫn", "chứ", "tuy", "rồi", "đến", "hỏi",
 })
+DANGLING_START_WORDS = frozenset({
+    "của", "với", "cho", "trong", "tại", "từ", "về", "trên", "dưới", "giữa",
+    "theo", "bằng", "ông", "bà", "anh", "chị", "em", "cô", "chú", "bác",
+    "dì", "thầy", "đã", "đang", "sẽ", "vừa", "mới", "không", "chưa", "chẳng",
+    "đừng", "hãy", "cũng", "vẫn", "rất", "quá", "hơn", "nhất", "bị", "được",
+    "một", "những", "các", "mọi", "mỗi", "từng", "cái", "con", "người", "tôi",
+    "chúng",
+})
+VI_COMPOUNDS = (
+    "ngoại giao", "xã giao", "tình báo", "nội gián", "đặc vụ", "sĩ quan",
+    "pháp lý", "luật sư", "biện lý", "thẩm phán", "tòa án", "phiên tòa",
+    "bệnh viện", "bác sĩ", "y tá", "điều dưỡng", "cấp cứu", "phẫu thuật",
+    "chẩn đoán", "xét nghiệm", "huyết áp", "bệnh nhân", "đột quỵ", "ung thư",
+    "nhiễm trùng", "động mạch", "tĩnh mạch", "trái tim", "não bộ", "xương sườn",
+    "tuyển mộ", "chiến dịch", "mật mã", "an ninh", "bí mật", "nhiệm vụ",
+    "thẩm vấn", "truy lùng", "đánh bom", "khủng bố", "cộng sự", "thủ tiêu",
+    "tài trợ", "hợp đồng", "thỏa thuận", "bằng chứng", "nhân chứng", "bảo mật",
+    "tự do", "nguy hiểm", "cẩn thận", "bình tĩnh", "nghiêm trọng", "bất thường",
+    "trách nhiệm", "đồng ý", "xin lỗi", "cảm ơn", "chúc mừng", "tạm biệt",
+    "tuyệt đối", "thật lòng", "rõ ràng", "dễ dàng", "khẩn cấp", "tai nạn",
+    "lao động", "giải mã", "liên lạc", "đồng nghiệp", "cấp trên", "gia đình",
+    "chồng cũ", "vợ cũ", "bạn gái", "bạn trai", "hôn thê", "địa chỉ",
+    "điện thoại", "thông tin", "dữ liệu", "hệ thống", "kế hoạch", "quy trình",
+    "vị trí", "sân thượng", "nhà thuyền", "bến xe", "bộ đàm", "quần áo",
+    "thiệp mời", "thực tập", "nhân viên", "phân tích", "lãnh đạo", "chính phủ",
+    "nhà nước", "quốc gia", "thế giới", "thành phố", "cảnh sát", "quân đội",
+    "thương tích", "phản quốc", "ám sát", "cơ quan", "trụ sở", "văn phòng",
+    "căn hộ", "ngân hàng", "công ty", "cổ phần", "tỷ phú", "hồ sơ",
+    "giấy tờ", "chìa khóa", "tài khoản", "kết quả", "vấn đề", "giải pháp",
+    "tình hình", "cơ hội", "mục tiêu", "đe dọa", "hậu quả", "nguyên nhân",
+    "lý do", "ý nghĩa", "suy nghĩ", "cảm xúc", "quyết định", "thời gian",
+    "tương lai", "quá khứ", "hiện tại", "bồi thường", "bộ phận", "chuyên viên",
+    "trưởng trạm", "phó trưởng", "phòng khám", "dân thường", "hoạt động",
+    "thứ hai", "thứ ba", "cuối năm", "nửa kia", "phòng không", "quyến rũ",
+    "nhà cung cấp", "tai mắt", "đại diện", "quyền truy cập", "đường dây",
+    "vũ khí", "đảo chính", "tiểu đoàn", "sát thủ", "gián điệp", "lộ trình",
+)
+GLOSSARY_FENCED_RE = re.compile(r"```glossary\s*\n(.*?)```", re.S | re.I)
+CALQUE_PATTERNS: tuple[tuple[str, str], ...] = (
+    (r"\bđó là lý do tại sao\b", "Văn dịch máy: dùng 'vì vậy' / 'nên mới'"),
+    (r"\bhãy chắc chắn rằng\b", "Văn dịch máy: dùng 'nhớ' / 'đảm bảo'"),
+    (r"\btôi có thể giúp gì cho (?:bạn|anh|cô)\b", "Dịch cứng: dùng 'cần gì ạ?' / 'tôi giúp được gì?'"),
+    (r"\bbạn có biết ý tôi là gì\b", "Dịch cứng: dùng 'hiểu ý tôi chứ?'"),
+    (r"\bmột cách rất\b", "Dịch cứng trạng từ '-ly': diễn đạt thẳng động từ/tính từ"),
+    (r"\bsự thật là rằng\b", "Dịch cứng: dùng 'sự thật là'"),
+    (r"\bở cuối ngày\b", "Dịch cứng 'at the end of the day': dùng 'suy cho cùng' / 'cuối cùng'"),
+)
 
 
 @dataclass
@@ -242,10 +291,95 @@ def load_protected_phrases(
     return tuple(found)
 
 
+def load_extra_compounds(path: Path | None) -> tuple[str, ...]:
+    if path is None:
+        return ()
+    p = path.expanduser().resolve()
+    if not p.is_file():
+        raise FileNotFoundError(f"Không tìm thấy file --compound-dict: {p}")
+    raw = p.read_text(encoding="utf-8-sig").strip()
+    if raw.startswith("["):
+        return tuple(str(x).strip() for x in json.loads(raw) if isinstance(x, str) and " " in x.strip())
+    return tuple(ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.startswith("#") and " " in ln.strip())
+
+
+def knuth_plass_break_2lines(
+    flat: str,
+    max_line: int = 42,
+    protected_phrases: tuple[str, ...] | list[str] = PROTECTED_PHRASES,
+    extra_compounds: tuple[str, ...] | list[str] = (),
+) -> str:
+    """Chọn điểm ngắt 2 dòng tối ưu theo mô hình Knuth–Plass (DP/chi phí toàn cục).
+
+    Tối thiểu hóa: cân bằng + phạt top-heavy + thưởng dấu câu/liên từ
+    + phạt cắt gãy từ ghép tiếng Việt/thuật ngữ spec + phạt rớt hư từ + phạt vượt CPL.
+    """
+    words = flat.split(" ")
+    if len(words) < 2:
+        return flat
+
+    # Dựng mảng vị trí ký tự [start, end) của từng từ & tập khoảng bị bảo vệ không được cắt giữa
+    starts: list[int] = []
+    pos = 0
+    for w in words:
+        starts.append(pos)
+        pos += len(w) + 1
+
+    protected_spans: list[tuple[int, int, float]] = []
+    for phrase in protected_phrases:
+        for pm in re.finditer(re.escape(phrase), flat, re.I):
+            protected_spans.append((pm.start(), pm.end(), 45.0))
+    for comp in (*VI_COMPOUNDS, *extra_compounds):
+        for cm in re.finditer(rf"(?<!\w){re.escape(comp)}(?!\w)", flat, re.I):
+            protected_spans.append((cm.start(), cm.end(), 40.0))
+
+    n = len(words)
+    # Trạng thái DP tối thiểu hóa chi phí khi chia thành 2 dòng: dp[k] = cost(words[:k]) + cost(words[k:])
+    best: tuple[float, str] | None = None
+    for k in range(1, n):
+        split_char = starts[k] - 1
+        left = flat[:split_char]
+        right = flat[split_char + 1:]
+        ll, lr = len(left), len(right)
+
+        # Chi phí cân bằng kiểu Knuth–Plass + ưu tiên nhẹ kim tự tháp ngược (bottom-heavy)
+        cost = abs(ll - lr) + ((ll - lr) * 0.6 if ll > lr + 3 else 0.0)
+
+        # Chi phí cú pháp tại biên k
+        prev_ch = left[-1]
+        last_left_word = words[k - 1].lower().strip('",.;:!?—–"\'()')
+        next_right_word = words[k].lower().strip('",.;:!?—–"\'()')
+        if prev_ch in ".?!":
+            cost -= 18.0
+        elif prev_ch in ",;:—–":
+            cost -= 12.0
+        elif next_right_word in BREAK_WORDS:
+            cost -= 6.0
+        if prev_ch not in ".?!,;:—–" and last_left_word in DANGLING_START_WORDS:
+            cost += 22.0
+
+        # Phạt cắt gãy cụm từ bảo vệ / từ ghép tiếng Việt
+        max_pen = 0.0
+        for ps, pe, pen in protected_spans:
+            if ps < split_char < pe and pen > max_pen:
+                max_pen = pen
+        cost += max_pen
+
+        # Phạt nặng vượt CPL max_line
+        over = max(0, ll - max_line) + max(0, lr - max_line)
+        cost += over * 200.0
+
+        if best is None or cost < best[0]:
+            best = (cost, f"{left}\n{right}")
+
+    return best[1] if best else flat
+
+
 def wrap_single_text(
     text: str,
     max_line: int = 42,
     protected_phrases: tuple[str, ...] | list[str] = PROTECTED_PHRASES,
+    extra_compounds: tuple[str, ...] | list[str] = (),
 ) -> str:
     if is_multi_speaker(text):
         return "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in text.split("\n"))
@@ -259,33 +393,12 @@ def wrap_single_text(
     if len(flat) <= max_line:
         return f"<i>{flat}</i>" if is_italic else flat
 
-    mid = len(flat) / 2.0
-    best: tuple[float, str] | None = None
-    for m in re.finditer(r" ", flat):
-        pos = m.start()
-        left, right = flat[:pos], flat[pos + 1:]
-        if not left or not right:
-            continue
-        score = abs(pos - mid)
-        prev_ch = left[-1]
-        next_word = right.split(" ", 1)[0].lower().strip('",.;:!?"')
-        if prev_ch in ",;:":
-            score -= 10
-        elif prev_ch in ".?!":
-            score -= 12
-        elif next_word in BREAK_WORDS:
-            score -= 5
-        for phrase in protected_phrases:
-            for pm in re.finditer(re.escape(phrase), flat, re.I):
-                if pm.start() < pos < pm.end():
-                    score += 35
-                    break
-        over = max(0, len(left) - max_line) + max(0, len(right) - max_line)
-        score += over * 25
-        if best is None or score < best[0]:
-            best = (score, f"{left}\n{right}")
-
-    wrapped = best[1] if best else flat
+    wrapped = knuth_plass_break_2lines(
+        flat,
+        max_line=max_line,
+        protected_phrases=protected_phrases,
+        extra_compounds=extra_compounds,
+    )
     return f"<i>{wrapped}</i>" if is_italic else wrapped
 
 
@@ -766,6 +879,24 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
             f"skipped {skipped} music/credit)"
         )
         lines = [header]
+
+        mem_path_str = getattr(args, "memory", None)
+        if mem_path_str:
+            mem_p = Path(mem_path_str).expanduser().resolve()
+            if mem_p.is_file():
+                try:
+                    mem = json.loads(mem_p.read_text(encoding="utf-8-sig"))
+                    if isinstance(mem, dict):
+                        lines.append("# Discourse Memory (TTA):")
+                        if mem.get("recent_summary"):
+                            lines.append(f"#   Summary: {mem['recent_summary']}")
+                        for ch, samples in list((mem.get("style_samples") or {}).items())[:6]:
+                            if samples:
+                                lines.append(f"#   Voice[{ch}]: " + " | ".join(str(s) for s in samples[-2:]))
+                        if mem.get("terms_delta"):
+                            lines.append("#   Recent terms: " + ", ".join(str(t) for t in mem["terms_delta"][-12:]))
+                except json.JSONDecodeError:
+                    pass
 
         # Bảng rút gọn các cặp A→B xuất hiện trong batch này
         if dmap and matrix:
@@ -1620,6 +1751,18 @@ def cmd_build(args: argparse.Namespace) -> int:
     for sw in sync_warnings:
         print(f"  [WARN] {sw}", file=sys.stderr)
 
+    shots_path_str = getattr(args, "shots", None)
+    if shots_path_str and (getattr(args, "snap_shots", False) or getattr(args, "snap_2frame", False)):
+        shots_data = json.loads(Path(shots_path_str).expanduser().resolve().read_text(encoding="utf-8-sig"))
+        cuts = [int(c) for c in (shots_data.get("cuts_ms") or [])]
+        fps_val = float(shots_data.get("fps") or 23.976)
+        out, snapped_n, gapped_n = snap_blocks_to_shots(
+            out, cuts, fps=fps_val,
+            snap_shots=bool(getattr(args, "snap_shots", False)),
+            snap_2frame=bool(getattr(args, "snap_2frame", False)),
+        )
+        print(f"Đã snap chuẩn Netflix ({fps_val:.3f}fps): {snapped_n} cú cắt cảnh, {gapped_n} khe 2-frame.")
+
     out_path.parent.mkdir(parents=True, exist_ok=True)
     write_srt(out_path, out)
     print(f"Đã xuất: {out_path} ({len(out)} block, bỏ qua {skipped} block rỗng/null, đánh số 1..{len(out)})")
@@ -1673,6 +1816,445 @@ def cmd_shift(args: argparse.Namespace) -> int:
     return 0
 
 
+def extract_pcm_window(
+    ffmpeg_bin: str,
+    mkv_path: Path,
+    start_ms: int,
+    end_ms: int,
+    sample_rate: int = 8000,
+) -> bytes:
+    """Trích audio mono đã lọc dải tần giọng nói (300–3400 Hz) dạng s16le PCM."""
+    cmd = [
+        ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-ss", fmt_ms(start_ms).replace(",", "."),
+        "-to", fmt_ms(end_ms).replace(",", "."),
+        "-i", str(mkv_path),
+        "-vn",
+        "-af", f"highpass=f=300,lowpass=f=3400,aresample={sample_rate}",
+        "-ac", "1",
+        "-f", "s16le",
+        "pipe:1",
+    ]
+    res = subprocess.run(cmd, capture_output=True, check=False)
+    return res.stdout if res.returncode == 0 else b""
+
+
+def compute_onset_envelope(
+    pcm_bytes: bytes,
+    sample_rate: int = 8000,
+    frame_ms: int = 20,
+) -> list[float]:
+    """Tính đường bao khởi phát năng lượng giọng nói (speech onset) từng khung frame_ms."""
+    if not pcm_bytes or len(pcm_bytes) < 4:
+        return []
+    usable = (len(pcm_bytes) // 2) * 2
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    hop = max(1, int(sample_rate * frame_ms / 1000))
+    log_rms: list[float] = []
+    for i in range(0, len(samples) - hop + 1, hop):
+        chunk = samples[i : i + hop]
+        s2 = 0
+        for v in chunk:
+            s2 += v * v
+        rms = math.sqrt(s2 / hop)
+        log_rms.append(math.log1p(rms))
+    if len(log_rms) < 3:
+        return [0.0] * len(log_rms)
+    onset = [0.0, 0.0]
+    for t in range(2, len(log_rms)):
+        onset.append(max(0.0, log_rms[t] - log_rms[t - 2]))
+    med = statistics.median(onset)
+    return [max(0.0, v - med) for v in onset]
+
+
+def score_onset_offset(
+    blocks: list[SrtBlock],
+    onset_env: list[float],
+    offset_ms: int,
+    win_start: int,
+    win_end: int,
+    frame_ms: int = 20,
+    tol_ms: int = 120,
+) -> tuple[float, int]:
+    """Cross-correlation giữa mốc bắt đầu câu thoại (start_ms) và speech onset envelope."""
+    n = len(onset_env)
+    if n == 0:
+        return 0.0, 0
+    rad = max(1, tol_ms // frame_ms)
+    score_sum = 0.0
+    count = 0
+    for b in blocks:
+        s = b.start_ms + offset_ms
+        if win_start + tol_ms <= s <= win_end - tol_ms:
+            center = int(round((s - win_start) / frame_ms))
+            lo = max(0, center - rad)
+            hi = min(n, center + rad + 1)
+            if lo < hi:
+                # Ưu tiên đỉnh onset gần tâm (trọng số tam giác)
+                best_val = 0.0
+                for idx in range(lo, hi):
+                    w = 1.0 - (abs(idx - center) / (rad + 1.0))
+                    val = onset_env[idx] * w
+                    if val > best_val:
+                        best_val = val
+                score_sum += best_val
+                count += 1
+    if count == 0:
+        return 0.0, 0
+    return score_sum / count, count
+
+
+def load_glossary_and_typos(
+    show_spec: Path | None = None,
+    season_spec: Path | None = None,
+    ep_spec: Path | None = None,
+) -> tuple[dict[str, list[str]], dict[str, str]]:
+    """Nạp bảng glossary EN→VI và typo_map từ 3 lớp spec (ep ghi đè season ghi đè show)."""
+    terms: dict[str, list[str]] = {}
+    typos: dict[str, str] = {}
+    for spec_path in (show_spec, season_spec, ep_spec):
+        if spec_path is None:
+            continue
+        p = spec_path.expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"Không tìm thấy file spec: {p}")
+        text = p.read_text(encoding="utf-8-sig")
+        for raw_block in GLOSSARY_FENCED_RE.findall(text):
+            data = json.loads(raw_block)
+            if isinstance(data, dict):
+                for k, v in (data.get("terms") or {}).items():
+                    vals = [str(x).strip() for x in v] if isinstance(v, list) else [str(v).strip()]
+                    terms[str(k).strip()] = [x for x in vals if x]
+                for tk, tv in (data.get("typos") or {}).items():
+                    typos[str(tk).strip()] = str(tv).strip()
+
+        in_section = False
+        for line in text.splitlines():
+            heading = re.match(r"^#{1,6}\s+(.*)$", line)
+            if heading:
+                in_section = bool(SPEC_TERM_SECTION_RE.search(heading.group(1)))
+                continue
+            if not in_section or "→" not in line:
+                continue
+            lhs, rhs = line.split("→", 1)
+            lhs_spans = re.findall(r"`([^`]+)`", lhs)
+            rhs_spans = re.findall(r"`([^`]+)`", rhs)
+            if lhs_spans and rhs_spans:
+                en_key = re.sub(r"\s*\([^)]*\)", "", lhs_spans[0]).strip()
+                if len(en_key) >= 3:
+                    clean_vi = [s.strip() for s in rhs_spans if s.strip()]
+                    if clean_vi:
+                        terms.setdefault(en_key, clean_vi)
+    return terms, typos
+
+
+def run_submqm_qc(
+    vi_blocks: list[SrtBlock],
+    orig_blocks: list[SrtBlock] | None,
+    terms: dict[str, list[str]],
+    typos: dict[str, str],
+    max_cps: float = 22.0,
+    min_dur_ms: int = 833,
+) -> list[dict]:
+    """Quét SubMQM tự động xuất danh sách cờ nhỏ gọn phục vụ lượt Reflect & Refine."""
+    orig_by_idx = {b.index: b for b in (orig_blocks or [])}
+    flags: list[dict] = []
+
+    for vb in vi_blocks:
+        plain = strip_tags(vb.text).strip()
+        flat = re.sub(r"\s*\n\s*", " ", plain).strip()
+        dur_ms = max(1, vb.end_ms - vb.start_ms)
+        dur_s = dur_ms / 1000.0
+        cps = len(flat) / dur_s
+        block_issues: list[dict] = []
+
+        if cps > max_cps and len(flat) > 10:
+            target_chars = max(8, int(math.floor(dur_s * 20.0)))
+            block_issues.append({
+                "type": "HIGH_CPS",
+                "detail": f"{cps:.1f} CPS > {max_cps:.1f} (rút gọn còn ~{target_chars} ký tự)",
+            })
+        if dur_ms < min_dur_ms and len(flat) > 8:
+            block_issues.append({
+                "type": "TOO_SHORT",
+                "detail": f"thời lượng {dur_ms}ms < {min_dur_ms}ms (20 frame @ 24fps)",
+            })
+        for bad, good in typos.items():
+            if re.search(rf"(?<!\w){re.escape(bad)}(?!\w)", flat, re.I):
+                block_issues.append({"type": "TYPO_SOURCE", "detail": f"gặp '{bad}' -> chuẩn hóa '{good}'"})
+        for pat, msg in CALQUE_PATTERNS:
+            if re.search(pat, flat, re.I):
+                block_issues.append({"type": "CALQUE_STYLE", "detail": msg})
+        if flat.isascii() and len(re.findall(r"[A-Za-z]{2,}", flat)) >= 3:
+            # Bỏ qua nếu toàn từ in hoa/tên riêng ngắn đã nằm trong glossary
+            if not any(flat.lower() == k.lower() for k in terms):
+                block_issues.append({"type": "ASCII_LEAK", "detail": "nghi sót câu tiếng Anh chưa dịch"})
+
+        if orig_blocks:
+            orig_idxs = _map_vi_block_to_orig_indices(vb, orig_blocks)
+            en_text = " ".join(strip_tags(orig_by_idx[i].text) for i in orig_idxs if i in orig_by_idx)
+            for en_term, vi_opts in terms.items():
+                if not re.search(rf"(?<!\w){re.escape(en_term)}(?!\w)", en_text, re.I):
+                    continue
+                if not any(opt.lower() in flat.lower() for opt in vi_opts):
+                    block_issues.append({
+                        "type": "GLOSSARY_MISS",
+                        "detail": f"gốc có '{en_term}', VI thiếu: {' / '.join(vi_opts)}",
+                    })
+
+        if block_issues:
+            flags.append({
+                "block": vb.index,
+                "time": f"{fmt_ms(vb.start_ms)} --> {fmt_ms(vb.end_ms)}",
+                "text": flat,
+                "issues": block_issues,
+            })
+    return flags
+
+
+def parse_fps_str(raw: str | None) -> float:
+    if not raw:
+        return 23.976
+    if "/" in raw:
+        num, den = raw.split("/", 1)
+        try:
+            d = float(den)
+            return float(num) / d if d > 0 else 23.976
+        except ValueError:
+            return 23.976
+    try:
+        v = float(raw)
+        return v if v > 0 else 23.976
+    except ValueError:
+        return 23.976
+
+
+def snap_blocks_to_shots(
+    blocks: list[SrtBlock],
+    cuts_ms: list[int],
+    fps: float = 23.976,
+    snap_shots: bool = True,
+    snap_2frame: bool = True,
+) -> tuple[list[SrtBlock], int, int]:
+    """Áp dụng chuẩn Netflix: snap cú cắt cảnh (1–11 frame) và khép khe 2-frame."""
+    if not blocks:
+        return [], 0, 0
+    frame_ms = 1000.0 / max(1.0, fps)
+    two_f = int(round(2 * frame_ms))
+    eleven_f = int(round(11 * frame_ms))
+    min_dur = 500
+    sorted_cuts = sorted(cuts_ms)
+    out = [SrtBlock(b.index, b.start_ms, b.end_ms, b.text) for b in blocks]
+    snapped = 0
+    gapped = 0
+
+    if snap_shots and sorted_cuts:
+        for i, b in enumerate(out):
+            prev_limit = (out[i - 1].end_ms + two_f) if i > 0 else 0
+            next_limit = (out[i + 1].start_ms - two_f) if i + 1 < len(out) else 10**12
+            # Snap start_ms vào cut gần nhất trong khoảng 1..11 frame
+            pos = bisect.bisect_left(sorted_cuts, b.start_ms)
+            for ci in (pos - 1, pos):
+                if 0 <= ci < len(sorted_cuts):
+                    cut = sorted_cuts[ci]
+                    dist = abs(cut - b.start_ms)
+                    if frame_ms * 0.5 <= dist <= eleven_f and prev_limit <= cut <= b.end_ms - min_dur:
+                        b.start_ms = cut
+                        snapped += 1
+                        break
+            # Snap end_ms về cut - 2 frame nếu cách cú cắt 1..11 frame
+            pos = bisect.bisect_left(sorted_cuts, b.end_ms)
+            for ci in (pos - 1, pos):
+                if 0 <= ci < len(sorted_cuts):
+                    cut = sorted_cuts[ci]
+                    dist = abs(cut - b.end_ms)
+                    target = cut - two_f
+                    if frame_ms * 0.5 <= dist <= eleven_f and b.start_ms + min_dur <= target <= next_limit:
+                        b.end_ms = target
+                        snapped += 1
+                        break
+
+    if snap_2frame:
+        for i in range(len(out) - 1):
+            a, b = out[i], out[i + 1]
+            gap = b.start_ms - a.end_ms
+            if 0 <= gap < two_f:
+                target = b.start_ms - two_f
+                if target - a.start_ms >= min_dur:
+                    a.end_ms = target
+                    gapped += 1
+            elif two_f < gap <= eleven_f:
+                target = b.start_ms - two_f
+                if target > a.end_ms:
+                    a.end_ms = target
+                    gapped += 1
+
+    return out, snapped, gapped
+
+
+def cmd_shot_cuts(args: argparse.Namespace) -> int:
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        print("Lỗi: Chưa tìm thấy `ffmpeg` trong PATH.", file=sys.stderr)
+        return 1
+    mkv_path = Path(args.mkv).expanduser().resolve()
+    if not mkv_path.is_file():
+        print(f"Lỗi: Không tìm thấy file video: {mkv_path}", file=sys.stderr)
+        return 1
+
+    info = probe_media_info(mkv_path)
+    video_stream = next((s for s in (info.get("streams") or []) if s.get("codec_type") == "video"), {})
+    fps_val = parse_fps_str(video_stream.get("r_frame_rate") or video_stream.get("avg_frame_rate"))
+    vf_parts = []
+    if args.fps_sample and args.fps_sample > 0:
+        vf_parts.append(f"fps={args.fps_sample}")
+    vf_parts.extend(["scale=160:-2", f"select='gt(scene,{args.threshold})'", "showinfo"])
+    cmd = [
+        ffmpeg_bin, "-nostdin", "-hide_banner", "-an",
+        "-i", str(mkv_path),
+        "-vf", ",".join(vf_parts),
+        "-f", "null", "-",
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
+    cuts_ms = sorted({
+        int(round(float(m) * 1000))
+        for m in re.findall(r"pts_time:\s*([0-9.]+)", res.stderr)
+    })
+    payload = {
+        "fps": round(fps_val, 3),
+        "frame_ms": round(1000.0 / fps_val, 2),
+        "threshold": args.threshold,
+        "fps_sample": args.fps_sample,
+        "cuts_ms": cuts_ms,
+    }
+    if args.out:
+        out_p = Path(args.out).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"Đã lưu: {out_p} ({len(cuts_ms)} cú cắt cảnh, fps={fps_val:.3f})")
+    else:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_qc(args: argparse.Namespace) -> int:
+    vi_path = Path(args.vi_srt).expanduser().resolve()
+    if not vi_path.is_file():
+        print(f"Lỗi: Không tìm thấy file: {vi_path}", file=sys.stderr)
+        return 1
+    vi_blocks, _, _ = read_srt(vi_path)
+    orig_blocks = read_srt(Path(args.orig).expanduser().resolve())[0] if args.orig else None
+    try:
+        terms, typos = load_glossary_and_typos(
+            Path(args.spec) if args.spec else None,
+            Path(args.season_spec) if args.season_spec else None,
+            Path(args.ep_spec) if args.ep_spec else None,
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Lỗi nạp glossary: {exc}", file=sys.stderr)
+        return 1
+
+    flags = run_submqm_qc(vi_blocks, orig_blocks, terms, typos, args.max_cps, args.min_dur_ms)
+    counts: dict[str, int] = {}
+    for item in flags:
+        for iss in item["issues"]:
+            counts[iss["type"]] = counts.get(iss["type"], 0) + 1
+
+    payload = {
+        "file": vi_path.name,
+        "total_blocks": len(vi_blocks),
+        "flagged_blocks": len(flags),
+        "glossary_terms": len(terms),
+        "counts": counts,
+        "flags": flags,
+    }
+    if args.out:
+        out_p = Path(args.out).expanduser().resolve()
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+    else:
+        print(f"SubMQM QC: {vi_path.name} | {len(flags)}/{len(vi_blocks)} block cần xem | glossary={len(terms)} mục")
+        if counts:
+            print("  Thống kê: " + ", ".join(f"{k}={v}" for k, v in sorted(counts.items())))
+        for item in flags[:20]:
+            msg = "; ".join(f"{i['type']}: {i['detail']}" for i in item["issues"])
+            print(f"  #{item['block']:04d} [{item['time']}] {item['text']}  -->  {msg}")
+        if len(flags) > 20:
+            print(f"  ... còn {len(flags) - 20} block nữa (dùng --out hoặc --json để xem hết).")
+    return 0
+
+
+def cmd_memory_update(args: argparse.Namespace) -> int:
+    mem_p = Path(args.memory).expanduser().resolve()
+    mem: dict = {
+        "episode_count": 0,
+        "recent_summary": "",
+        "last_lines": [],
+        "style_samples": {},
+        "terms_delta": [],
+    }
+    if mem_p.is_file():
+        try:
+            loaded = json.loads(mem_p.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                mem.update(loaded)
+        except json.JSONDecodeError:
+            pass
+
+    mem["episode_count"] = int(mem.get("episode_count", 0)) + 1
+    if args.summary:
+        mem["recent_summary"] = args.summary.strip()
+
+    if args.terms_added:
+        existing_terms = list(mem.get("terms_delta") or [])
+        seen = {t.lower() for t in existing_terms}
+        raw_t = Path(args.terms_added)
+        new_items = (
+            [ln.strip() for ln in raw_t.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+            if raw_t.is_file()
+            else [x.strip() for x in args.terms_added.split(",") if x.strip()]
+        )
+        for item in new_items:
+            if item.lower() not in seen:
+                seen.add(item.lower())
+                existing_terms.append(item)
+        mem["terms_delta"] = existing_terms[-40:]
+
+    if args.vi_srt:
+        vi_blocks, _, _ = read_srt(Path(args.vi_srt).expanduser().resolve())
+        mem["last_lines"] = [
+            {"index": b.index, "text": re.sub(r"\s*\n\s*", " / ", strip_tags(b.text)).strip()}
+            for b in vi_blocks[-5:]
+        ]
+        if args.dialogue_map:
+            dmap = load_dialogue_map(Path(args.dialogue_map))
+            orig_blocks = read_srt(Path(args.orig).expanduser().resolve())[0] if args.orig else None
+            samples: dict[str, list[str]] = dict(mem.get("style_samples") or {})
+            for b in vi_blocks:
+                idxs = _map_vi_block_to_orig_indices(b, orig_blocks)
+                entry = next((dmap["lines"][i] for i in idxs if i in dmap["lines"]), None)
+                if not entry or not entry.get("from"):
+                    continue
+                speaker = str(entry["from"]).upper()
+                flat = re.sub(r"\s*\n\s*", " ", strip_tags(b.text)).strip()
+                if 12 <= len(flat) <= 65 and not is_multi_speaker(b.text):
+                    cur = list(samples.get(speaker) or [])
+                    if flat not in cur:
+                        cur.append(flat)
+                        samples[speaker] = cur[-args.max_samples:]
+            mem["style_samples"] = samples
+
+    mem_p.parent.mkdir(parents=True, exist_ok=True)
+    mem_p.write_text(json.dumps(mem, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"Đã cập nhật discourse memory: {mem_p} (tập thứ {mem['episode_count']}, {len(mem.get('style_samples') or {})} nhân vật)")
+    return 0
+
+
 def cmd_sync_check(args: argparse.Namespace) -> int:
     ffmpeg_bin = shutil.which("ffmpeg")
     if not ffmpeg_bin:
@@ -1717,18 +2299,125 @@ def cmd_sync_check(args: argparse.Namespace) -> int:
             if we > ws + 5000:
                 windows.append((ws, we))
 
+    method = getattr(args, "method", "onset")
     workers = max(1, min(args.workers, len(windows)))
+    offsets = list(range(-args.max_offset, args.max_offset + 1, args.step_ms))
+    if 0 not in offsets:
+        offsets.append(0)
+        offsets.sort()
+
+    win_onsets: list[tuple[int, int, list[float]]] = []
+    if method == "onset":
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                (ws, we, pool.submit(extract_pcm_window, ffmpeg_bin, mkv_path, ws, we, 8000))
+                for ws, we in windows
+            ]
+            for ws, we, fut in futs:
+                env = compute_onset_envelope(fut.result(), sample_rate=8000, frame_ms=20)
+                if env:
+                    win_onsets.append((ws, we, env))
+        if not win_onsets:
+            method = "silence"
+
+    if method == "onset":
+        def pooled_score(subset, off: int) -> float:
+            s_sum = 0.0
+            c_sum = 0
+            for ws, we, env in subset:
+                sc, cnt = score_onset_offset(clean, env, off, ws, we)
+                s_sum += sc * cnt
+                c_sum += cnt
+            return (s_sum / c_sum) if c_sum else 0.0
+
+        zero_score = pooled_score(win_onsets, 0)
+        scored = [(off, pooled_score(win_onsets, off)) for off in offsets]
+        best_off, best_score = max(scored, key=lambda item: (item[1], -abs(item[0])))
+
+        per_win = []
+        for ws, we, env in win_onsets:
+            z_sc, cnt = score_onset_offset(clean, env, 0, ws, we)
+            b_off, b_sc = max(
+                ((off, score_onset_offset(clean, env, off, ws, we)[0]) for off in offsets),
+                key=lambda item: (item[1], -abs(item[0])),
+            )
+            per_win.append({
+                "window": f"{fmt_ms(ws)}-->{fmt_ms(we)}",
+                "zero_score": round(z_sc, 4),
+                "best_offset_ms": b_off,
+                "best_score": round(b_sc, 4),
+                "sub_cues": cnt,
+            })
+
+        half = max(1, len(win_onsets) // 2)
+        early_set, late_set = win_onsets[:half], win_onsets[-half:]
+        early_off, early_sc = max(((off, pooled_score(early_set, off)) for off in offsets), key=lambda item: (item[1], -abs(item[0])))
+        late_off, late_sc = max(((off, pooled_score(late_set, off)) for off in offsets), key=lambda item: (item[1], -abs(item[0])))
+        drift_ms = late_off - early_off
+        gain = best_score - zero_score
+        rel_gain = (gain / max(1e-6, best_score)) if best_score > 0 else 0.0
+        early_rel = (early_sc - pooled_score(early_set, 0)) / max(1e-6, early_sc) if early_sc > 0 else 0.0
+        late_rel = (late_sc - pooled_score(late_set, 0)) / max(1e-6, late_sc) if late_sc > 0 else 0.0
+
+        verdict = "OK"
+        if dur_ms is not None and span_end > dur_ms + 1500:
+            verdict = "LENGTH_MISMATCH"
+        elif (
+            len(win_onsets) >= 4
+            and abs(drift_ms) >= 700
+            and max(early_rel, late_rel) >= 0.15
+            and abs(early_off - late_off) > abs(best_off) * 0.5
+            and (early_sc + late_sc) / 2.0 > best_score * 1.12
+        ):
+            verdict = "DRIFTING"
+        elif abs(best_off) >= 300 and rel_gain >= 0.18:
+            verdict = "SHIFTED"
+
+        if args.json:
+            print(json.dumps({
+                "method": "onset",
+                "verdict": verdict,
+                "video_duration_ms": dur_ms,
+                "srt_last_end_ms": span_end,
+                "zero_score": round(zero_score, 4),
+                "best_offset_ms": best_off,
+                "best_score": round(best_score, 4),
+                "rel_gain": round(rel_gain, 3),
+                "early_offset_ms": early_off,
+                "late_offset_ms": late_off,
+                "drift_ms": drift_ms,
+                "windows": per_win,
+            }, ensure_ascii=False, indent=2))
+        else:
+            print(f"Sync-check [onset 300-3400Hz]: {srt_path.name} vs {mkv_path.name}")
+            if dur_ms is not None:
+                print(f"  Thời lượng: SRT cuối={fmt_ms(span_end)} | Video={fmt_ms(dur_ms)}")
+            print(
+                f"  Điểm onset @0ms: {zero_score:.3f} | "
+                f"Tốt nhất: {best_off:+d}ms ({best_score:.3f}, Δrel={rel_gain * 100:+.1f}%)"
+            )
+            print(f"  Đầu vs cuối phim: đầu={early_off:+d}ms | cuối={late_off:+d}ms (trôi={drift_ms:+d}ms)")
+            for w in per_win:
+                print(
+                    f"    {w['window']} :: @0ms={w['zero_score']:.3f} | "
+                    f"best={w['best_offset_ms']:+d}ms ({w['best_score']:.3f}, n={w['sub_cues']})"
+                )
+            if verdict == "OK":
+                print("  [PASS] Mốc bắt đầu phụ đề khớp khởi phát giọng nói video.")
+            elif verdict == "SHIFTED":
+                print(f"  [FAIL] Nghi lệch hằng số {best_off:+d}ms! Thử: srt_tool.py shift \"{srt_path}\" --offset-ms {best_off}")
+            elif verdict == "DRIFTING":
+                print(f"  [FAIL] Nghi trôi tuyến tính (đầu {early_off:+d}ms -> cuối {late_off:+d}ms, Δ={drift_ms:+d}ms)!")
+            else:
+                print("  [FAIL] Phụ đề dài vượt quá video — nghi sai bản release hoặc sai FPS!")
+        return 0 if verdict == "OK" else 1
+
     with ThreadPoolExecutor(max_workers=workers) as pool:
         futs = [
             (ws, we, pool.submit(detect_silences, ffmpeg_bin, mkv_path, ws, we, args.noise, args.min_dur))
             for ws, we in windows
         ]
         win_speech = [(ws, we, invert_silences_to_speech(ws, we, fut.result())) for ws, we, fut in futs]
-
-    offsets = list(range(-args.max_offset, args.max_offset + 1, args.step_ms))
-    if 0 not in offsets:
-        offsets.append(0)
-        offsets.sort()
 
     def pooled_score(subset: list[tuple[int, int, list[tuple[int, int]]]], off: int) -> float:
         hit_sum = 0.0
@@ -2049,6 +2738,7 @@ def build_parser() -> argparse.ArgumentParser:
     pbd.add_argument("--spec", help="File đặc tả show.spec.md có khối ```pronoun-matrix")
     pbd.add_argument("--season-spec", help="File đặc tả season.spec.md (ghi đè show)")
     pbd.add_argument("--ep-spec", help="File đặc tả E<YY>.spec.md (ghi đè season & show)")
+    pbd.add_argument("--memory", help="File memory.json (Rolling Discourse Memory / TTA)")
     pbd.set_defaults(func=cmd_batch_dump)
 
     pw = sub.add_parser("wrap", help="Gộp câu ngắn về 1 dòng và cân lại dòng > max-line (mặc định 42).")
@@ -2092,7 +2782,39 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB cho silencedetect khi truyền --mkv")
     pb.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu khoảng lặng (giây)")
     pb.add_argument("--allow-time-overflow", action="store_true", help="Cho phép explicit 'times' nới vượt biên block gốc")
+    pb.add_argument("--shots", help="File shot_cuts.json từ lệnh shot-cuts")
+    pb.add_argument("--snap-shots", action="store_true", help="Snap biên cue cách cú cắt 1–11 frame chuẩn Netflix")
+    pb.add_argument("--snap-2frame", action="store_true", help="Khép khe micro-gap về tối thiểu 2 frame chuẩn Netflix")
     pb.set_defaults(func=cmd_build)
+
+    pshot = sub.add_parser("shot-cuts", help="Phát hiện cú cắt cảnh thật trong .mkv để snap timing hoặc phân cảnh.")
+    pshot.add_argument("mkv")
+    pshot.add_argument("--threshold", type=float, default=0.35, help="Ngưỡng thay đổi cảnh (mặc định: 0.35)")
+    pshot.add_argument("--fps-sample", type=float, default=6.0, help="Tốc độ lấy mẫu fps khi quét (0 = toàn bộ frame; mặc định: 6)")
+    pshot.add_argument("--out", help="Đường dẫn lưu shot_cuts.json")
+    pshot.set_defaults(func=cmd_shot_cuts)
+
+    pqc = sub.add_parser("qc", help="Quét SubMQM tự động (glossary, typo gốc, calque, CPS, câu quá ngắn, sót EN).")
+    pqc.add_argument("vi_srt")
+    pqc.add_argument("--orig", help="File .eng.srt gốc để đối chiếu thuật ngữ glossary")
+    pqc.add_argument("--spec", help="File show.spec.md")
+    pqc.add_argument("--season-spec", help="File season.spec.md")
+    pqc.add_argument("--ep-spec", help="File E<YY>.spec.md")
+    pqc.add_argument("--max-cps", type=float, default=22.0, help="Ngưỡng tốc độ đọc ký tự/giây (mặc định: 22)")
+    pqc.add_argument("--min-dur-ms", type=int, default=833, help="Thời lượng tối thiểu ms (mặc định: 833 ~ 20 frame)")
+    pqc.add_argument("--out", help="Lưu danh sách cờ ra qc_flags.json")
+    pqc.add_argument("--json", action="store_true", help="Xuất JSON ra stdout")
+    pqc.set_defaults(func=cmd_qc)
+
+    pmem = sub.add_parser("memory-update", help="Cập nhật Rolling Discourse Memory (TTA) sau mỗi tập.")
+    pmem.add_argument("memory", help="Đường dẫn memory.json")
+    pmem.add_argument("--summary", help="Tóm tắt 2–3 câu nối tập sau")
+    pmem.add_argument("--vi-srt", help="File .vi.srt vừa dịch xong để lấy 5 dòng cuối & câu mẫu nhân vật")
+    pmem.add_argument("--orig", help="File .eng.srt gốc (dùng cùng --dialogue-map)")
+    pmem.add_argument("--dialogue-map", help="File dialogue_map.json để trích câu mẫu theo từng nhân vật")
+    pmem.add_argument("--terms-added", help="Danh sách thuật ngữ mới (chuỗi phẩy hoặc đường dẫn file)")
+    pmem.add_argument("--max-samples", type=int, default=3, help="Số câu mẫu tối đa mỗi nhân vật (mặc định: 3)")
+    pmem.set_defaults(func=cmd_memory_update)
 
     psh = sub.add_parser("shift", help="Dịch mốc thời gian hoặc đổi hệ số FPS cho file .srt.")
     psh.add_argument("srt")
@@ -2114,6 +2836,7 @@ def build_parser() -> argparse.ArgumentParser:
     psc.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB cho silencedetect (mặc định: -28)")
     psc.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu khoảng lặng giây (mặc định: 0.10)")
     psc.add_argument("--workers", type=int, default=default_workers, help=f"Số ffmpeg song song (mặc định: {default_workers})")
+    psc.add_argument("--method", choices=("onset", "silence"), default="onset", help="Thuật toán đo lệch: onset (mặc định, lọc 300-3400Hz) hoặc silence")
     psc.add_argument("--json", action="store_true", help="Xuất kết quả dạng JSON")
     psc.set_defaults(func=cmd_sync_check)
 
