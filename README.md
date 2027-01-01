@@ -9,7 +9,7 @@ Không Whisper · Không phiên âm audio · Không `pip install` · Tuyệt đ�
 [![Release](https://img.shields.io/github/v/release/hunght37/mkv-srt-vi?style=flat-square&color=2ea043)](https://github.com/hunght37/mkv-srt-vi/releases/latest)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white)](#yêu-cầu)
 [![Dependencies](https://img.shields.io/badge/deps-stdlib%20%2B%20ffmpeg-0f766e?style=flat-square)](#yêu-cầu)
-[![Tests](https://img.shields.io/badge/tests-56%20unittest-2563eb?style=flat-square)](#kiểm-thử)
+[![Tests](https://img.shields.io/badge/tests-69%20unittest-2563eb?style=flat-square)](#kiểm-thử)
 
 [Tính năng](#tính-năng-nổi-bật) · [Quy trình](#quy-trình-hoạt-động) · [Cài đặt](#cài-đặt) · [Sử dụng nhanh](#sử-dụng-nhanh) · [Tài liệu CLI](./references/cli.md)
 
@@ -26,14 +26,14 @@ Dịch phụ đề thuần văn bản thường nhầm **người nói, giới t
 | Tính năng | Mô tả |
 | --- | --- |
 | **Tách phụ đề an toàn (+ dự phòng SDH)** | `extract-srt` mặc định chỉ chọn track tiếng Anh thường dạng text (`eng`), từ chối `SDH`/`HI`/`CC`/`forced`/PGS. Nếu `.mkv` **chỉ có SDH và không có `eng` thường**, có phương án dự phòng **`--fallback-sdh`** hoặc **`scripts/sdh_to_eng.py`** để tự lọc `[...]`, `(...)`, nhãn người nói `NAME:`, nhạc `♪`, credit thành `.eng.srt` sạch và dọn `.sdh.srt` tạm. |
-| **Chống lệch & trôi phụ đề** | `sync-check` mặc định dùng **`--method onset`** (lọc dải giọng `300–3400 Hz`, biên bậc **Haar ~240ms** + **Youden's J** cắt padding cuối `200ms`, giữ nguyên `--method silence` để đối chiếu). `shift` dịch `ms` hoặc đổi FPS. `build` chặn nhảy cóc block thoại, chặn `times` vượt biên và chồng lấn. |
+| **Chống lệch & trôi phụ đề** | `sync-check` mặc định dùng **`--method onset`** (lọc dải giọng `300–3400 Hz`, khởi phát `log-RMS` 2-frame `40ms` + cửa sổ dung sai tam giác `±120ms`, giữ nguyên `--method silence` dùng **Youden's J** để đối chiếu). `shift` dịch `ms` hoặc đổi FPS. `build` chặn nhảy cóc block thoại, chặn `times` vượt biên, dò `silencedetect` song song và kiểm tra chồng lấn sau `snap-shots`. |
 | **Trích ảnh thông minh & nhận diện người nói** | Chạy `ffmpeg` song song (`--workers`), ghép lưới **`--grid 4x4`**, chụp **giữa block (`--sample-ratio 0.35`)**, **`--focus-pronouns`** tự bắt buộc chụp **turn thứ 2 của mỗi cảnh mới (reverse-shot lộ mặt người nghe B)**, block 2 người / danh xưng / gọi tên (**`vocative_cue`**) / thoại `<i>`, gom **`scenes`** vào `frames_map.json`, **`--verify-scenes`** (exact-seek `480px` cho 2 câu mở cảnh + mọi block rủi ro), tùy chọn **`--shots shot_cuts.json`**. |
 | **Đặc tả 3 lớp & Khóa cứng `pronoun-matrix`** | Tách biệt hoàn toàn xưng hô theo cặp có hướng `from → to` và `mode` cảnh qua `specs/<TênPhim>/show.spec.md` → `S<XX>/season.spec.md` → `S<XX>/E<YY>.spec.md`. **Khóa cứng mặc định (`locked: true`):** cấm đổi `self`/`addr` giữa cảnh/tập nếu thiếu **`change_reason`** (+ `trigger_block`). Hỗ trợ neo hình ảnh `appearance`, `aliases`, `disguises` (cải trang/tóc giả) và ```` ```glossary ````. |
 | **Ngắt dòng Knuth–Plass DP & Discourse Memory** | `wrap` / `build` tối ưu ngắt 2 dòng kiểu **Knuth–Plass DP** (tránh cắt gãy từ ghép tiếng Việt & thuật ngữ spec, chống rớt hư từ cuối dòng 1, ưu tiên kim tự tháp ngược). `memory-update` + `batch-dump --memory` duy trì tóm tắt, 5 câu cuối, câu mẫu giọng từng nhân vật và thuật ngữ mới xuyên suốt các tập. |
 | **Dịch 2 lượt, `init-dialogue-map` & SubMQM `qc`** | `init-dialogue-map` dựng khung `dialogue_map.json` đủ **`100%`** block thoại kèm `risks` & gợi ý `name_hits` (`confidence: "pending"`). `batch-dump --strict-map` chặn dịch khi còn block chưa khóa, in **`# Character visual anchors:`**, **`# Active pronoun rules (LOCKED):`**, `[CTX]` và nhãn `<Sxx mode \| A→B>`. Lượt **6C `qc`** quét `HIGH_CPS`, `TOO_SHORT < 833ms`, `GLOSSARY_MISS`, `TYPO_SOURCE`, `CALQUE_STYLE`, `ASCII_LEAK`. |
 | **Kiểm soát chất lượng chặt chẽ** | `audit --orig --mkv --pronouns --strict-pronouns` kiểm tra đồng bộ **toàn tập** (độ phủ, block sót/mồ côi, lệch trung vị, độ trôi quý đầu → cuối, độ dài `.mkv`), **khóa cứng xưng hô toàn diện** (`forbid`, **allow-list đại từ ngôi 1/2** bỏ qua ngôi 3 / từ ghép / trích dẫn / `<chức danh> <Tên người khác>`, **trôi xuyên cảnh toàn tập**, `change_reason`, độ phủ `dialogue_map` `100%`, nhân vật lạ, lệch `present` cảnh, `confidence: low/pending`), liên tục `1..N`, chồng lấn, thẻ `<i>`, sót `♪`/credit, `> 2` dòng, `> 42` ký tự. |
 | **Dọn dẹp & mux MKV sạch (bắt buộc mặc định)** | Sau mỗi tập/phim đạt `audit`, `mux_vi_and_cleanup.py` tự xóa `.eng.srt` đã tách, gỡ track `SDH`/`HI`/`CC` có sẵn trong `.mkv`, giữ sub Anh thường (tắt mặc định) và mux `.vi.srt` (`vie`, mặc định) sang `<src-dir>/mux` bằng `mkvmerge`. |
-| **Không phụ thuộc thư viện ngoài** | Toàn bộ mã nguồn và `56` unit/integration test chỉ dùng **Python stdlib** + `ffmpeg` / `ffprobe` *(tùy chọn `mkvmerge` cho bước mux cuối)*. |
+| **Không phụ thuộc thư viện ngoài** | Toàn bộ mã nguồn và `69` unit/integration test chỉ dùng **Python stdlib** + `ffmpeg` / `ffprobe` *(tùy chọn `mkvmerge` cho bước mux cuối)*. |
 
 ## Quy trình hoạt động
 
@@ -111,13 +111,13 @@ flowchart LR
 Cài vào thư mục skills của dự án (khuyến nghị, bám đúng bản phát hành mới nhất):
 
 ```bash
-git clone --branch v1.4.3 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
+git clone --branch v1.5.0 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
 ```
 
 Hoặc cài dùng chung (global):
 
 ```bash
-git clone --branch v1.4.3 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
+git clone --branch v1.5.0 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
 ```
 
 ## Sử dụng nhanh
@@ -205,7 +205,7 @@ mkv-srt-vi/
 │   ├── sdh_to_eng.py           # Dự phòng làm sạch eng SDH -> .eng.srt khi .mkv thiếu track eng thường & dọn .sdh.srt
 │   └── mux_vi_and_cleanup.py   # Xóa .eng.srt đã tách, gỡ track SDH và mux .vi.srt mặc định bằng mkvmerge
 ├── tests/
-│   └── test_mkv_srt_vi.py      # 56 bài kiểm thử tự động (unittest + ffmpeg/mkvmerge thật)
+│   └── test_mkv_srt_vi.py      # 69 bài kiểm thử tự động (unittest + ffmpeg/mkvmerge thật)
 ├── README.md
 └── .gitignore
 ```
@@ -218,7 +218,7 @@ Chạy toàn bộ kiểm thử cục bộ (không cần cài thêm gói ngoài):
 python -m unittest discover -s tests -v
 ```
 
-Bộ test tự động bỏ qua các bài cần `ffmpeg`/`ffprobe`/`mkvmerge` thật nếu máy chưa cài; khi đã có sẵn, cả **56/56** bài test (từ chối SDH mặc định + phương án dự phòng `--fallback-sdh` / `sdh_to_eng.py` lọc `[...]`/`(...)`/`NAME:`/nhạc/credit & dọn `.sdh.srt`, cảnh báo `start_time`, `sync-check`, `shift`, rào chắn chống lệch trong `build`, `audit --orig --mkv --strict-sync`, kế thừa ma trận xưng hô 3 lớp & khóa cứng `change_reason`, `init-dialogue-map` + `vocative_cue` + `name_hits`, `audit --pronouns --strict-pronouns` gồm allow-list đại từ ngôi 1/2 bỏ qua ngôi 3 / từ ghép / trích dẫn / tên riêng người khác, trôi xuyên cảnh toàn tập, nhân vật chưa khai báo, lệch `present` cảnh, `offscreen`/`channel`, độ phủ `dialogue_map`, `confidence: low/pending`, `batch-dump --strict-map` + `# Character visual anchors:` + `[CTX]` + `--memory`, `--sample-ratio` / `--focus-pronouns` (turn #2 reverse-shot) / `--verify-scenes` thật, lưới `2x2`, giữ lưới cũ khi zoom, fallback keyframe GOP đơn, lọc credit đã dịch, wrap Knuth–Plass DP `≤ 42` ký tự, SubMQM `qc` + glossary 3 lớp, `shot-cuts` snapping + `extract_frames --shots`, Haar speech-onset cross-correlation, `memory-update`, `silences --ranges`, nạp cụm từ từ `spec.md`, và dọn `.eng.srt` + gỡ SDH + mux `.vi.srt` mặc định) đều được kiểm chứng end-to-end.
+Bộ test tự động bỏ qua các bài cần `ffmpeg`/`ffprobe`/`mkvmerge` thật nếu máy chưa cài; khi đã có sẵn, cả **69/69** bài test (từ chối SDH mặc định + phương án dự phòng `--fallback-sdh` / `sdh_to_eng.py` lọc `[...]`/`(...)`/`NAME:`/nhạc/credit & dọn `.sdh.srt`, cảnh báo `start_time`, `sync-check`, `shift`, rào chắn chống lệch trong `build`, `audit --orig --mkv --strict-sync`, kế thừa ma trận xưng hô 3 lớp & khóa cứng `change_reason`, `init-dialogue-map` + `vocative_cue` + `name_hits`, `audit --pronouns --strict-pronouns` gồm allow-list đại từ ngôi 1/2 bỏ qua ngôi 3 / từ ghép / trích dẫn / tên riêng người khác, trôi xuyên cảnh toàn tập, nhân vật chưa khai báo, lệch `present` cảnh, `offscreen`/`channel`, độ phủ `dialogue_map`, `confidence: low/pending`, `batch-dump --strict-map` + `# Character visual anchors:` + `[CTX]` + `--memory`, `--sample-ratio` / `--focus-pronouns` (turn #2 reverse-shot) / `--verify-scenes` thật, lưới `2x2`, giữ lưới cũ khi zoom, fallback keyframe GOP đơn, lọc credit đã dịch, wrap Knuth–Plass DP `≤ 42` ký tự, SubMQM `qc` + glossary 3 lớp, `shot-cuts` snapping + `extract_frames --shots`, onset cross-correlation, `memory-update`, `silences --ranges`, nạp cụm từ từ `spec.md`, và dọn `.eng.srt` sau khi mux + gỡ SDH + mux `.vi.srt` mặc định) đều được kiểm chứng end-to-end.
 
 ---
 

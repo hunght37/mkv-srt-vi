@@ -1,6 +1,6 @@
 # Tài liệu CLI — `mkv-srt-vi`
 
-Cả hai script trong `scripts/` chỉ dùng **thư viện chuẩn Python 3.10+** (không cần `pip install`), kết hợp `ffmpeg` và `ffprobe` có sẵn trong `PATH`.
+Cả bốn script trong `scripts/` chỉ dùng **thư viện chuẩn Python 3.10+** (không cần `pip install`), kết hợp `ffmpeg` và `ffprobe` có sẵn trong `PATH` *(tùy chọn `mkvmerge` cho `mux_vi_and_cleanup.py`)*.
 
 ## Cài đặt `ffmpeg` & `ffprobe`
 
@@ -117,7 +117,7 @@ Dựng sẵn toàn bộ `scenes` và mọi block thoại (bỏ nhạc/credit) v�
 python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--memory "<memory.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"] [--strict-map]
 ```
 
-Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:vocative_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--memory`, in thêm `# Discourse Memory (TTA):` để giữ mạch & giọng nhân vật giữa các tập. Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in `# Character visual anchors:` (`appearance`, `disguises`, `aliases`), bảng `# Active pronoun rules (LOCKED):` (kèm `change_reason` nếu có), `# Pronoun lock warnings:`, và nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng. Cờ `--strict-map` chặn xuất batch (exit `1`) nếu còn block chưa gán `from→to`, `confidence: low/pending`, hoặc `pronoun-matrix` có thay đổi thiếu `change_reason`.
+Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:vocative_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--memory`, in thêm `# Discourse Memory (TTA):` để giữ mạch & giọng nhân vật giữa các tập. Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in `# Character visual anchors:` (`appearance`, `disguises`, `aliases`), bảng `# Active pronoun rules (LOCKED):` (kèm phạm vi `block` & `change_reason` nếu có), `# Pronoun lock warnings:`, và nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` (kèm `xưng=... gọi=...` cho vế `đáp=`) ngay trên từng dòng. Cờ `--strict-map` chặn xuất batch (exit `1`) nếu còn block chưa gán `from→to`, block `multi_speaker` thiếu `reply_from`/`reply_to`, `confidence: low/pending`, hoặc `pronoun-matrix` có thay đổi thiếu `change_reason`.
 
 ### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu (đơn hoặc hàng loạt)
 
@@ -141,10 +141,12 @@ In các khoảng lặng dạng `HH:MM:SS,mmm --> HH:MM:SS,mmm (dur=Xs)` theo m�
 ### `build` — Lắp bản dịch JSON đúng timestamp gốc (hỗ trợ `merge` / `split` / `rebalance`)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10] [--allow-time-overflow] [--shots "<shot_cuts.json>" [--snap-shots] [--snap-2frame]]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" build "<eng_srt>" "<translations.json>" "<out_vi_srt>" [--auto-clean] [--auto-wrap] [--max-line 42] [--mkv "<mkv>"] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--compound-dict "<compounds.txt|json>"] [--gap-ms 100] [--noise -28] [--min-dur 0.10] [--allow-time-overflow] [--allow-empty] [--shots "<shot_cuts.json>" [--snap-shots] [--snap-2frame]]
 ```
 
-- **Ràng buộc chống lệch:**
+- **Ràng buộc chống lệch & chống dịch hụt:**
+  - Chặn bỏ trống / `null` / `""` ở mọi block **thoại** (chỉ cho phép ở block rỗng, nhạc thuần `♪` hoặc credit; thêm `--allow-empty` nếu cố ý bỏ) và in tỷ lệ `phủ thoại EN: X/Y`.
+  - Cảnh báo `[WARN]` nếu block gốc có thoại 2 người (`- `) mà bản dịch chỉ có 1 dòng.
   - Chặn `merge` / `rebalance` nhảy cóc qua block thoại ở giữa (chỉ cho bỏ qua block nhạc/credit).
   - Cảnh báo `[WARN]` nếu `merge` qua khoảng nghỉ `> 1500ms` hoặc tổng thời lượng `> 8s`.
   - Chặn `"times"` chỉ định tay vượt biên block gốc quá `±50ms` (trừ khi thêm `--allow-time-overflow`) và kiểm tra chồng lấn / `start >= end` toàn bộ đầu ra trước khi ghi file.
@@ -177,7 +179,7 @@ Mặc định (nếu không truyền `--in-place` hay `--out`) lưu ra `<stem>.c
 ### `wrap` — Chuẩn hóa độ dài dòng
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 42] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] (--in-place | --out "<out.srt>")
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" wrap "<srt>" [--max-line 42] [--spec "<show.spec.md>"] [--terms "<terms.txt|json>"] [--compound-dict "<compounds.txt|json>"] (--in-place | --out "<out.srt>")
 ```
 
 Mặc định lưu ra `<stem>.wrap.srt`. Không chứa cụm từ cứng theo phim; truyền `--spec` (tự đọc mục `Thuật ngữ / Tên riêng` hoặc khối ```` ```protected-terms ````) hoặc `--terms` (file text/JSON) để bảo vệ cụm từ riêng. Không phá dòng của block nhiều người nói (`>= 2` dòng bắt đầu bằng `- `) và không động vào thẻ `<i>` nội dòng phức tạp.
@@ -204,7 +206,7 @@ Quét video thu nhỏ `160px` (`-an`, mặc định `6 fps`) để xuất `shot_
 python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" qc "<vi_srt>" [--orig "<eng_srt>"] [--spec "<show>"] [--season-spec "<season>"] [--ep-spec "<ep>"] [--max-cps 22] [--min-dur-ms 833] [--out "<qc_flags.json>"] [--json]
 ```
 
-Bắt `HIGH_CPS`, `TOO_SHORT` (`< 20 frame @ 24fps`), `TYPO_SOURCE` (từ khối ```` ```glossary ````), `CALQUE_STYLE`, `ASCII_LEAK`, và `GLOSSARY_MISS` (từ bảng `` `EN` → `VI` `` trong 3 lớp spec hoặc khối ```` ```glossary ```` JSON `{"terms": {...}, "typos": {...}}`).
+Bắt `MISSING_SPEAKER_LINE` (gốc 2 người nhưng còn 1 dòng), `UNDER_TRANSLATED` (nghi dịch hụt `< 42%` sau khi xét `±1` block lân cận), `UNTRANSLATED_COPY` (giữ nguyên câu `>= 2` từ thường tiếng Anh), `HIGH_CPS`, `TOO_SHORT` (`< 20 frame @ 24fps`), `TYPO_SOURCE` (từ khối ```` ```glossary ````), `CALQUE_STYLE`, `ASCII_LEAK`, và `GLOSSARY_MISS` (từ bảng `` `EN` → `VI` `` trong 3 lớp spec hoặc khối ```` ```glossary ```` JSON `{"terms": {...}, "typos": {...}}`).
 
 ### `memory-update` — Rolling Discourse Memory (TTA)
 
@@ -220,7 +222,7 @@ Cập nhật tóm tắt tập gần nhất, 5 câu cuối, thuật ngữ mới v
 python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" sync-check "<mkv>" "<srt>" [--method onset|silence] [--samples 8] [--window-sec 45] [--max-offset 3000] [--step-ms 100] [--noise -28] [--min-dur 0.10] [--workers N] [--json]
 ```
 
-Mặc định dùng **`--method onset`**: lọc dải tần giọng nói **`300–3400 Hz`** (`aresample=8000`), kết hợp biên bậc **Haar (`after - before` ~240ms)** tại mốc **`start_ms`** và **Youden's J** trên mặt nạ tiếng nói (cắt `200ms` cuối câu) để loại bỏ báo giả do nhạc nền trầm, âm tiết nhấn giữa câu và đuôi phụ đề dài. Dùng `--method silence` để quay về chế độ `silencedetect` nhị phân.
+Mặc định dùng **`--method onset`**: lọc dải tần giọng nói **`300–3400 Hz`** (`aresample=8000`), tính đường bao khởi phát năng lượng **2-frame (`40ms`) trên `log-RMS`** trừ trung vị tại mốc **`start_ms`** và đối chiếu tương quan chéo với cửa sổ dung sai tam giác **`±120ms` (`240ms`)** để loại bỏ báo giả do nhạc nền trầm, âm tiết nhấn giữa câu và đuôi phụ đề dài. Dùng `--method silence` để quay về chế độ `silencedetect` nhị phân với **Youden's J**.
 
 ### `audit` — Kiểm tra bắt buộc file `.vi.srt` đầu ra
 
@@ -308,8 +310,8 @@ Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu t
   - Còn sót ký hiệu `♪` hoặc credit phụ đề (`Captioning sponsored by`, `Captioned by`, `Media Access Group`, `wgbh.org`, `Subtitles by`).
   - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
   - Sub cuối vượt quá độ dài `--mkv` hơn `2s`.
-  - Khi bật `--strict-sync` kèm `--orig`: block gốc bị sót không chồng thời gian, block Việt mồ côi, độ lệch trung vị `>= 150ms`, hoặc trôi dần quý đầu → quý cuối `>= 300ms`.
-  - Khi bật `--strict-pronouns` kèm `--pronouns`: phát hiện đại từ bị cấm (`forbid`), đại từ ngoài whitelist (`self`/`addr`/`allow_extra`, bỏ qua ngôi 3, trích dẫn `"..."` và `<chức danh> <Tên người khác>`), đổi xưng hô thiếu `change_reason`, trôi xưng hô xuyên cảnh toàn tập, `dialogue_map` thiếu block (`< 100%`), nhân vật chưa khai báo, lệch danh sách `present` (không phải `offscreen`/`channel`), hoặc block `confidence: low/pending`.
+  - Khi bật `--strict-sync` kèm `--orig`: block gốc bị sót không chồng thời gian, block Việt mồ côi, `MISSING_SPEAKER_LINE` (gốc 2 người nhưng chỉ còn 1 dòng), độ lệch trung vị `>= 150ms`, hoặc trôi dần quý đầu → quý cuối `>= 300ms`. *(Riêng `UNDER_TRANSLATED` & `UNTRANSLATED_COPY` luôn báo `[WARN]`.)*
+  - Khi bật `--strict-pronouns` kèm `--pronouns`: phát hiện đại từ bị cấm (`forbid`), đại từ ngoài whitelist (`self`/`addr`/`allow_extra`, bỏ qua ngôi 3, trích dẫn `"..."` và `<chức danh> <Tên người khác>`), đổi xưng hô thiếu `change_reason`, trôi xưng hô xuyên cảnh toàn tập, `dialogue_map` thiếu block (`< 100%`), block 2 lượt nói nhưng phụ đề chỉ có 1 dòng, nhân vật chưa khai báo, lệch danh sách `present` (không phải `offscreen`/`channel`), hoặc block `confidence: low/pending`.
 - **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, cảnh báo đồng bộ so với `--orig`, lệch số dòng `reply_from`/`reply_to`, cặp nhân vật chưa khóa rule trong `pronoun-matrix`, và các mục khóa cứng bên trên khi chưa bật `--strict-pronouns`.
 
 ---
@@ -317,10 +319,10 @@ Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu t
 ## 3. `scripts/mux_vi_and_cleanup.py`
 
 Cần **`mkvmerge`** (thuộc bộ [MKVToolNix](https://mkvtoolnix.download/)). **Bắt buộc mặc định** ngay sau khi dịch xong và kiểm tra `audit` đạt (chỉ bỏ qua khi người dùng yêu cầu rõ; nếu thiếu `mkvmerge` thì giữ `.vi.srt` và báo rõ lệnh cài). Script tự động:
-1. Chỉ chọn các file `.mkv` đã có file `.vi.srt` tương ứng (dung lượng `> 0`).
-2. Xóa các file `.eng.srt` đã tách (trừ khi đặt `--keep-eng-srt`).
-3. Gỡ toàn bộ track phụ đề `SDH` / `HI` / `CC` / `hearing_impaired`, giữ track phụ đề gốc thường (tắt mặc định) và mux `.vi.srt` (`language=vie`, mặc định) vào file `.mkv` mới tại `--out-dir` (không ghi đè `.mkv` gốc).
-4. Kiểm tra lại bằng `mkvmerge -J` để bảo đảm không còn track `SDH` nào trong file đầu ra.
+1. Chỉ chọn các file `.mkv` đã có file `.vi.srt` tương ứng (dung lượng `> 0`; khi `--recursive` tự bỏ qua thư mục `--out-dir` và giữ nguyên cấu trúc thư mục con).
+2. Gỡ toàn bộ track phụ đề `SDH` / `HI` / `CC` / `hearing_impaired`, giữ track phụ đề gốc thường (tắt mặc định) và mux `.vi.srt` (`language=vie`, mặc định) vào file `.mkv` mới tại `--out-dir` (không ghi đè `.mkv` gốc).
+3. Kiểm tra lại bằng `mkvmerge -J` để bảo đảm không còn track `SDH` nào trong file đầu ra (nếu còn thì xóa file đầu ra lỗi và giữ nguyên `.eng.srt`).
+4. Chỉ **sau khi mux & xác minh đạt** mới xóa file `.eng.srt` tương ứng (trừ khi đặt `--keep-eng-srt`).
 
 ### Cú pháp
 
@@ -381,28 +383,3 @@ python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" "video.sdh.srt" --out "
 # Dọn sạch *.sdh.srt sau khi cả thư mục đã có .vi.srt
 python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" "./shows" --cleanup-sdh --require-vi
 ```
-
----
-
-## 4. `scripts/sdh_to_eng.py`
-
-Dự phòng **tùy chọn** khi người dùng yêu cầu xử lý `.mkv` **không có** track tiếng Anh thường (`eng` non-SDH) mà chỉ có track `SDH` / `HI` dạng text. (`srt_tool.py extract-srt` vẫn giữ quy tắc cứng từ chối SDH.)
-
-1. Ưu tiên tách track tiếng Anh thường nếu có.
-2. Nếu không có, tách track `SDH` ra `<tên_mkv>.sdh.srt`, lọc bỏ chú thích `[...]`, `(...)` mang nghĩa SDH, nhãn người nói `NAME:`, nhạc `♪` và credit để tạo `<tên_mkv>.eng.srt` sạch (UTF-8 CRLF, đánh số `1..N`).
-3. Sau khi dịch xong `.vi.srt`, chạy `--cleanup-sdh --require-vi` để xóa sạch các file `.sdh.srt` tạm.
-
-### Cú pháp
-
-```text
-python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" <mkv_or_sdh_or_dir> [--out "<eng.srt>"] [--recursive] [--delete-sdh-now] [--cleanup-sdh] [--require-vi] [--dry-run]
-```
-
-| Cờ | Ý nghĩa |
-| --- | --- |
-| `--out FILE` | File `.eng.srt` đầu ra (chỉ dùng cho 1 file đơn) |
-| `--recursive` | Quét cả thư mục con |
-| `--delete-sdh-now` | Xóa ngay `.sdh.srt` sau khi tạo xong `.eng.srt` |
-| `--cleanup-sdh` | Chỉ xóa các file `*.sdh.srt` tạm |
-| `--require-vi` | Khi `--cleanup-sdh`, chỉ xóa `.sdh.srt` nếu đã có `.vi.srt` tương ứng |
-| `--dry-run` | Chỉ xem trước, không tách/ghi/xóa |

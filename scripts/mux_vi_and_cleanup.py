@@ -72,12 +72,32 @@ def split_subtitle_tracks(info: dict) -> tuple[list[int], list[int]]:
     return keep_ids, sdh_ids
 
 
-def find_targets(src_dir: Path, pattern: str, recursive: bool) -> list[tuple[Path, Path, Path]]:
+def configure_utf8_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+
+def find_targets(
+    src_dir: Path,
+    pattern: str,
+    recursive: bool,
+    out_dir: Path | None = None,
+) -> list[tuple[Path, Path, Path]]:
     mkv_files = sorted(src_dir.rglob(pattern) if recursive else src_dir.glob(pattern))
+    out_resolved = out_dir.resolve() if out_dir is not None else None
+    src_resolved = src_dir.resolve()
+    skip_out_dir = out_resolved is not None and out_resolved != src_resolved
     targets: list[tuple[Path, Path, Path]] = []
     for mkv in mkv_files:
         if not mkv.is_file():
             continue
+        if skip_out_dir:
+            try:
+                mkv.resolve().relative_to(out_resolved)
+                continue
+            except ValueError:
+                pass
         vi_srt = mkv.with_suffix(".vi.srt")
         if vi_srt.is_file() and vi_srt.stat().st_size > 0:
             eng_srt = mkv.with_suffix(".eng.srt")
@@ -103,6 +123,7 @@ def format_track_summary(info: dict) -> str:
 
 
 def main() -> int:
+    configure_utf8_console()
     parser = argparse.ArgumentParser(
         description="Xóa file .eng.srt đã tách, gỡ track SDH và mux .vi.srt vào file MKV mới."
     )
@@ -126,7 +147,7 @@ def main() -> int:
         print(f"[ERROR] Thư mục nguồn không tồn tại: {args.src_dir}", file=sys.stderr)
         return 1
 
-    targets = find_targets(args.src_dir, args.glob, args.recursive)
+    targets = find_targets(args.src_dir, args.glob, args.recursive, out_dir=out_dir)
     if not targets:
         print("[INFO] Không tìm thấy cặp .mkv + .vi.srt hợp lệ.")
         return 0
@@ -136,30 +157,21 @@ def main() -> int:
     if not args.dry_run:
         out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Bước 1: Kiểm tra trước toàn bộ nguồn và xóa các file .eng.srt tương ứng
+    # Bước 1: Kiểm tra trước toàn bộ nguồn (chỉ xóa .eng.srt sau khi mux & xác minh đạt)
     plans: list[tuple[Path, Path, Path, list[int], list[int]]] = []
     for mkv, vi_srt, eng_srt in targets:
         info = identify_mkv(mkvmerge, mkv)
         keep_ids, sdh_ids = split_subtitle_tracks(info)
         plans.append((mkv, vi_srt, eng_srt, keep_ids, sdh_ids))
 
+    # Bước 2: Gỡ SDH và mux .vi.srt vào thư mục đích, sau đó mới xóa .eng.srt tương ứng
     deleted_count = 0
-    if not args.keep_eng_srt:
-        for _, _, eng_srt, _, _ in plans:
-            if eng_srt.is_file():
-                if args.dry_run:
-                    print(f"[DRY-RUN] Sẽ xóa: {eng_srt.name} ({eng_srt.stat().st_size} B)")
-                else:
-                    size = eng_srt.stat().st_size
-                    eng_srt.unlink()
-                    print(f"[DELETED] {eng_srt.name} ({size} B)")
-                deleted_count += 1
-
-    # Bước 2: Gỡ SDH và mux .vi.srt vào thư mục đích
     failed: list[str] = []
     muxed_count = 0
-    for idx, (mkv, vi_srt, _, keep_ids, sdh_ids) in enumerate(plans, start=1):
-        out_mkv = out_dir / mkv.name
+    src_resolved = args.src_dir.resolve()
+    for idx, (mkv, vi_srt, eng_srt, keep_ids, sdh_ids) in enumerate(plans, start=1):
+        rel = mkv.resolve().relative_to(src_resolved) if args.recursive else Path(mkv.name)
+        out_mkv = out_dir / rel
         if out_mkv.resolve() == mkv.resolve():
             print(f"  [FAIL] File đầu ra trùng với file nguồn: {out_mkv}", file=sys.stderr)
             failed.append(mkv.name)
@@ -182,12 +194,16 @@ def main() -> int:
             str(vi_srt),
         ]
 
-        print(f"\n[{idx}/{len(plans)}] {mkv.name}")
+        print(f"\n[{idx}/{len(plans)}] {rel}")
         print(f"  Bỏ SDH track: {sdh_ids or 'không có'} | Giữ sub gốc: {keep_ids or 'không có'} | Thêm: {vi_srt.name}")
         if args.dry_run:
             print(f"  [DRY-RUN] Sẽ xuất: {out_mkv}")
+            if not args.keep_eng_srt and eng_srt.is_file():
+                print(f"  [DRY-RUN] Sẽ xóa sau mux: {eng_srt.name} ({eng_srt.stat().st_size} B)")
+                deleted_count += 1
             continue
 
+        out_mkv.parent.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             cmd,
             capture_output=True,
@@ -209,6 +225,7 @@ def main() -> int:
         out_info = identify_mkv(mkvmerge, out_mkv)
         _, out_sdh = split_subtitle_tracks(out_info)
         if out_sdh:
+            out_mkv.unlink(missing_ok=True)
             print(f"  [FAIL] Vẫn còn track SDH trong file đầu ra: {out_sdh}")
             failed.append(mkv.name)
             continue
@@ -216,6 +233,11 @@ def main() -> int:
         warn_tag = " (có cảnh báo mkvmerge)" if proc.returncode == 1 else ""
         print(f"  [OK]{warn_tag} {out_mkv} ({out_mkv.stat().st_size:,} B)")
         print(f"  Tracks: {format_track_summary(out_info)}")
+        if not args.keep_eng_srt and eng_srt.is_file():
+            size = eng_srt.stat().st_size
+            eng_srt.unlink()
+            print(f"  [DELETED] {eng_srt.name} ({size} B)")
+            deleted_count += 1
         muxed_count += 1
 
     print(

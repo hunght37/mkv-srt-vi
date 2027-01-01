@@ -1983,5 +1983,392 @@ class SdhToEngTests(unittest.TestCase):
             self.assertEqual([b.text for b in blocks], ["Stay back."])
 
 
+class OptimizationRegressionTests(unittest.TestCase):
+    def test_pronoun_match_skips_quoted_compounds_and_allows_real_verbs(self):
+        # Không bắt nhầm trong trích dẫn, từ ghép ngôn ngữ/quốc gia, số nhiều hoặc chức danh
+        self.assertFalse(srt_tool._match_pronoun_term("anh", "Tôi nói tiếng Anh và đến nước Anh."))
+        self.assertFalse(srt_tool._match_pronoun_term("anh", 'Hắn bảo "anh yêu em".'))
+        self.assertFalse(srt_tool._match_pronoun_term("tôi", "Chúng tôi đồng ý."))
+        self.assertFalse(srt_tool._match_pronoun_term("bác", "Bác sĩ đang tới."))
+        self.assertFalse(srt_tool._match_pronoun_term("chú", "Chú ý nghe nhé."))
+        # Không được nuốt đại từ thật đi trước động từ thông thường
+        self.assertTrue(srt_tool._match_pronoun_term("anh", "Anh học ở đâu?"))
+        self.assertTrue(srt_tool._match_pronoun_term("anh", "Anh bỏ chạy à?"))
+        self.assertTrue(srt_tool._match_pronoun_term("cô", "Cô dẫn tôi đi nhé."))
+
+    def test_wrap_collapses_double_spaces_and_compound_dict_cli(self):
+        self.assertEqual(
+            srt_tool.wrap_single_text("Tôi  đã  bảo  anh\nđừng  gọi  nữa.", max_line=42),
+            "Tôi đã bảo anh đừng gọi nữa.",
+        )
+        wrapped = srt_tool.wrap_single_text(
+            "Họ  vừa  nhận  được  bản  mật  lệnh  đặc  biệt  gửi  từ  trụ  sở  lúc  sáng.",
+            max_line=42,
+            extra_compounds=("mật lệnh đặc biệt",),
+        )
+        self.assertNotIn("  ", wrapped)
+        self.assertNotIn(" \n", wrapped)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cd = d / "compounds.json"
+            cd.write_text(json.dumps(["mật lệnh đặc biệt"]), encoding="utf-8")
+            srt = d / "in.srt"
+            out = d / "out.srt"
+            srt.write_text(
+                "1\r\n00:00:01,000 --> 00:00:04,000\r\n"
+                "Họ vừa nhận được bản mật lệnh đặc biệt gửi từ trụ sở lúc sáng.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            res = run_cli(
+                SRT_TOOL_PATH, "wrap", str(srt),
+                "--compound-dict", str(cd), "--out", str(out),
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            lines = srt_tool.read_srt(out)[0][0].text.split("\n")
+            self.assertTrue("mật lệnh đặc biệt" in lines[0] or "mật lệnh đặc biệt" in lines[1], lines)
+
+    def test_batch_dump_multi_speaker_strict_map_and_mid_batch_rule_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "MICHAEL": {"name": "Michael", "gender": "M", "age": 45},
+                        "OLIVIA": {"name": "Olivia", "gender": "F", "age": 28},
+                    },
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "default", "self": ["tôi"], "addr": ["cô"]},
+                        {
+                            "from": "MICHAEL", "to": "OLIVIA", "mode": "private",
+                            "from_block": 2, "to_block": 3,
+                            "self": ["anh"], "addr": ["em"],
+                            "change_reason": "Tỏ tình",
+                        },
+                        {"from": "OLIVIA", "to": "MICHAEL", "mode": "default", "self": ["tôi"], "addr": ["anh"]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            eng = d / "ep.eng.srt"
+            eng.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,000\r\nHello.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:04,500\r\n- Wait.\r\n- I'm here.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap_p = d / "dialogue_map.json"
+            dmap = {
+                "scenes": [{"id": "S01", "mode": "private"}],
+                "lines": {
+                    "1": {"scene": "S01", "from": "MICHAEL", "to": "OLIVIA", "confidence": "high"},
+                    "2": {
+                        "scene": "S01", "from": "MICHAEL", "to": "OLIVIA",
+                        "multi_speaker": True, "reply_from": "", "reply_to": "",
+                        "confidence": "high",
+                    },
+                },
+            }
+            dmap_p.write_text(json.dumps(dmap, ensure_ascii=False), encoding="utf-8")
+
+            r_fail = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "10", "--batch-num", "1",
+                "--dialogue-map", str(dmap_p), "--spec", str(spec), "--strict-map",
+            )
+            self.assertEqual(r_fail.returncode, 1)
+
+            dmap["lines"]["2"]["reply_from"] = "OLIVIA"
+            dmap["lines"]["2"]["reply_to"] = "MICHAEL"
+            dmap_p.write_text(json.dumps(dmap, ensure_ascii=False), encoding="utf-8")
+            r_ok = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "10", "--batch-num", "1",
+                "--dialogue-map", str(dmap_p), "--spec", str(spec), "--strict-map",
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("đáp=OLIVIA→MICHAEL xưng=tôi gọi=anh", r_ok.stdout)
+            self.assertIn("tự xưng=tôi, gọi=cô", r_ok.stdout)
+            self.assertIn("tự xưng=anh, gọi=em", r_ok.stdout)
+            self.assertIn("block 2..3", r_ok.stdout)
+
+    def test_glossary_ep_markdown_overrides_show_and_word_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            show = d / "show.spec.md"
+            ep = d / "E01.spec.md"
+            show.write_text(
+                "## Thuật ngữ quy ước\n"
+                "- `asset` → `nguồn tin`\n\n"
+                "```glossary\n"
+                + json.dumps({"terms": {"asset": ["cộng sự"]}}, ensure_ascii=False)
+                + "\n```\n",
+                encoding="utf-8",
+            )
+            ep.write_text(
+                "## Thuật ngữ quy ước\n"
+                "- `asset` → `nội gián`\n",
+                encoding="utf-8",
+            )
+            terms, _ = srt_tool.load_glossary_and_typos(show, None, ep)
+            self.assertEqual(terms["asset"], ["nội gián"])
+
+            show_only, _ = srt_tool.load_glossary_and_typos(show, None, None)
+            self.assertEqual(show_only["asset"], ["cộng sự"])
+
+            # Word boundary: "ER" must not match inside "error"
+            orig = [srt_tool.SrtBlock(1, 0, 2000, "Take him to ER.")]
+            vi = [srt_tool.SrtBlock(1, 0, 2000, "Có error rồi.")]
+            flags = srt_tool.run_submqm_qc(vi, orig, {"ER": ["ER"]}, {})
+            self.assertTrue(any(i["type"] == "GLOSSARY_MISS" for f in flags for i in f["issues"]))
+
+    def test_build_bad_shots_and_snap_2frame_respects_shot_cut(self):
+        # snap_2frame must NOT stretch block 1 past shot cut 3000ms
+        blocks = [
+            srt_tool.SrtBlock(1, 1000, 2917, "Một."),
+            srt_tool.SrtBlock(2, 3100, 4800, "Hai."),
+        ]
+        snapped, _, _ = srt_tool.snap_blocks_to_shots(
+            blocks, [3000], fps=23.976, snap_shots=True, snap_2frame=True
+        )
+        self.assertEqual(snapped[0].end_ms, 2917)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            tr = d / "tr.json"
+            out = d / "ep.vi.srt"
+            eng.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8", newline="")
+            tr.write_text(json.dumps({"1": "Chào."}), encoding="utf-8")
+            bad = run_cli(
+                SRT_TOOL_PATH, "build", str(eng), str(tr), str(out),
+                "--shots", str(d / "missing.json"), "--snap-shots",
+            )
+            self.assertEqual(bad.returncode, 1)
+            self.assertIn("Không tìm thấy file --shots", bad.stderr)
+
+    def test_memory_update_long_terms_and_corrupt_json_warning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mem = d / "memory.json"
+            mem.write_text("{broken json", encoding="utf-8")
+            long_terms = ",".join(f"Term{i:03d}" for i in range(45))
+            self.assertGreater(len(long_terms), 260)
+            res = run_cli(
+                SRT_TOOL_PATH, "memory-update", str(mem),
+                "--terms-added", long_terms,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("[WARN]", res.stderr)
+            data = json.loads(mem.read_text(encoding="utf-8"))
+            self.assertEqual(len(data["terms_delta"]), 40)
+
+    def test_detect_silences_closes_trailing_silence(self):
+        fake_stderr = "silence_start: 1.0\nsilence_end: 1.4 | silence_duration: 0.4\nsilence_start: 2.2\n"
+        with mock.patch.object(
+            srt_tool.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", fake_stderr),
+        ):
+            hits = srt_tool.detect_silences("ffmpeg", Path("fake.mkv"), 5000, 8000, min_dur=0.1)
+        self.assertEqual(hits, [(6000, 6400, 0.4), (7200, 8000, 0.8)])
+
+    def test_extract_frames_clean_zoom_unsorted_cuts_and_bad_shots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "zoom_0001_0002.jpg").write_bytes(b"old")
+            (d / "grid_0001_0002.jpg").write_bytes(b"old")
+            extract_frames.clean_stale_outputs(d)
+            self.assertFalse((d / "zoom_0001_0002.jpg").exists())
+            self.assertFalse((d / "grid_0001_0002.jpg").exists())
+
+            srt = d / "ep.srt"
+            srt.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8", newline="")
+            mkv = d / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            bad_shots = d / "bad.json"
+            bad_shots.write_text("{bad", encoding="utf-8")
+            if HAS_FFMPEG:
+                res = run_cli(EXTRACT_FRAMES_PATH, str(mkv), str(srt), "--shots", str(bad_shots))
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("Lỗi đọc --shots", res.stderr)
+
+        ef_blocks = [
+            extract_frames.SubtitleBlock(1, "00:00:01.000", "A.", 1000, 1500),
+            extract_frames.SubtitleBlock(2, "00:00:01.600", "B.", 1600, 2100),
+        ]
+        # Unsorted shot_cuts_ms must still split scenes accurately
+        scenes = extract_frames.build_scenes(ef_blocks, scene_gap_ms=2000, shot_cuts_ms=[5000, 1550, 200])
+        self.assertEqual(len(scenes), 2)
+
+    def test_sdh_to_eng_cleans_temp_on_empty_clean_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mkv = d / "ep.mkv"
+            mkv.write_bytes(b"fake")
+            out_eng = d / "ep.eng.srt"
+            sdh_tmp = d / "ep.sdh.srt"
+            streams = [make_stream(2, title="SDH", hearing_impaired=1)]
+
+            def fake_extract(_ff, _m, _idx, out_srt, _codec=""):
+                out_srt.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\n[ALARM]\r\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(sdh_to_eng.srt_tool, "probe_subtitle_streams", return_value=streams),
+                mock.patch.object(sdh_to_eng, "extract_stream", side_effect=fake_extract),
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = sdh_to_eng.process_mkv("ffmpeg", mkv, out_eng, delete_sdh_now=True, dry_run=False)
+            self.assertEqual(rc, 1)
+            self.assertFalse(sdh_tmp.exists(), "Phải xóa .sdh.srt tạm kể cả khi lọc ra rỗng")
+
+    def test_mux_preserves_eng_srt_on_failure_and_recursive_skips_out_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sub_dir = d / "S01"
+            sub_dir.mkdir()
+            out_dir = d / "mux"
+            (out_dir / "S01").mkdir(parents=True)
+
+            mkv = sub_dir / "ep01.mkv"
+            mkv.write_bytes(b"fake")
+            eng = sub_dir / "ep01.eng.srt"
+            eng.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nHi.\r\n", encoding="utf-8")
+            vi = sub_dir / "ep01.vi.srt"
+            vi.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nChào.\r\n", encoding="utf-8")
+            # Pre-existing muxed output must be ignored by --recursive when out_dir != src_dir
+            (out_dir / "S01" / "ep01.mkv").write_bytes(b"fake")
+            (out_dir / "S01" / "ep01.vi.srt").write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nChào.\r\n", encoding="utf-8")
+
+            targets = mux_cleanup.find_targets(d, "*.mkv", recursive=True, out_dir=out_dir)
+            self.assertEqual([t[0].resolve() for t in targets], [mkv.resolve()])
+            # When out_dir == src_dir, files must NOT be silently hidden
+            targets_same = mux_cleanup.find_targets(sub_dir, "*.mkv", recursive=False, out_dir=sub_dir)
+            self.assertEqual([t[0].resolve() for t in targets_same], [mkv.resolve()])
+
+            fake_info = {"tracks": [{"id": 2, "type": "subtitles", "properties": {"language": "eng"}}]}
+            with (
+                mock.patch.object(mux_cleanup, "find_mkvmerge", return_value="mkvmerge"),
+                mock.patch.object(mux_cleanup, "identify_mkv", return_value=fake_info),
+                mock.patch.object(
+                    mux_cleanup.subprocess,
+                    "run",
+                    return_value=subprocess.CompletedProcess([], 2, "", "boom"),
+                ),
+                mock.patch.object(
+                    sys, "argv",
+                    [str(MUX_CLEANUP_PATH), "--src-dir", str(d), "--out-dir", str(out_dir), "--recursive"],
+                ),
+                redirect_stdout(io.StringIO()),
+                redirect_stderr(io.StringIO()),
+            ):
+                rc = mux_cleanup.main()
+            self.assertEqual(rc, 1)
+            self.assertTrue(eng.is_file(), "Không được xóa .eng.srt khi mkvmerge thất bại")
+
+    def test_build_rejects_null_or_empty_dialogue_unless_allow_empty(self):
+        eng_srt = (
+            "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>♪ Intro ♪</i>\r\n\r\n"
+            "2\r\n00:00:03,000 --> 00:00:04,500\r\nWait, don't shoot!\r\n\r\n"
+            "3\r\n00:00:05,000 --> 00:00:07,000\r\n- Where is he?\r\n- Upstairs.\r\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            tr = d / "tr.json"
+            out = d / "ep.vi.srt"
+            eng.write_text(eng_srt, encoding="utf-8", newline="")
+            tr.write_text(json.dumps({"1": None, "2": "", "3": "Hắn ở đâu rồi?"}, ensure_ascii=False), encoding="utf-8")
+
+            r_fail = run_cli(SRT_TOOL_PATH, "build", str(eng), str(tr), str(out))
+            self.assertEqual(r_fail.returncode, 1)
+            self.assertIn("#0002", r_fail.stderr)
+            self.assertIn("Wait, don't shoot!", r_fail.stderr)
+            self.assertFalse(out.exists())
+
+            r_ok = run_cli(SRT_TOOL_PATH, "build", str(eng), str(tr), str(out), "--allow-empty")
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("phủ thoại EN: 1/2", r_ok.stdout)
+            self.assertIn("gốc có thoại 2 người nhưng bản dịch chỉ có 1 dòng", r_ok.stderr)
+
+    def test_find_translation_gaps_qc_and_audit_strict_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            eng = d / "ep.eng.srt"
+            vi = d / "ep.vi.srt"
+            eng.write_text(
+                "1\r\n00:00:01,000 --> 00:00:03,000\r\n- Where is the key?\r\n- Under the mat.\r\n\r\n"
+                "2\r\n00:00:04,000 --> 00:00:07,000\r\nI'll have to check her chart. They were updating her blood work.\r\n\r\n"
+                "3\r\n00:00:08,000 --> 00:00:10,000\r\nGo now.\r\n\r\n"
+                "4\r\n00:00:11,000 --> 00:00:12,500\r\nBashir Hamed.\r\n\r\n"
+                "5\r\n00:00:13,000 --> 00:00:14,500\r\nCan you grab that\r\n\r\n"
+                "6\r\n00:00:14,600 --> 00:00:17,000\r\nbriefcase for me before the meeting starts?\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            # 1: sót lượt người nói thứ 2; 2: dịch hụt (<42%); 3: chép nguyên tiếng Anh; 4: tên riêng (bỏ qua);
+            # 5+6: rebalance kéo dài sang 5 khiến 6 ngắn nhưng tổng 5+6 bình thường (KHÔNG được báo nhầm!)
+            vi.write_text(
+                "1\r\n00:00:01,000 --> 00:00:03,000\r\nChìa khóa ở đâu?\r\n\r\n"
+                "2\r\n00:00:04,000 --> 00:00:07,000\r\nTôi sẽ xem bệnh án.\r\n\r\n"
+                "3\r\n00:00:08,000 --> 00:00:10,000\r\nGo now.\r\n\r\n"
+                "4\r\n00:00:11,000 --> 00:00:12,500\r\nBashir Hamed.\r\n\r\n"
+                "5\r\n00:00:13,000 --> 00:00:14,500\r\nAnh lấy giúp tôi cái cặp hồ sơ kia\r\n\r\n"
+                "6\r\n00:00:14,600 --> 00:00:17,000\r\ntrước giờ họp nhé?\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            r_qc = run_cli(SRT_TOOL_PATH, "qc", str(vi), "--orig", str(eng), "--json")
+            self.assertEqual(r_qc.returncode, 0, r_qc.stderr)
+            counts = json.loads(r_qc.stdout)["counts"]
+            self.assertEqual(counts.get("MISSING_SPEAKER_LINE"), 1)
+            self.assertEqual(counts.get("UNDER_TRANSLATED"), 1)
+            self.assertEqual(counts.get("UNTRANSLATED_COPY"), 1)
+
+            r_aud = run_cli(SRT_TOOL_PATH, "audit", str(vi), "--orig", str(eng), "--strict-sync")
+            self.assertEqual(r_aud.returncode, 1, r_aud.stdout)
+            self.assertIn("bỏ sót lượt người nói thứ 2", r_aud.stdout)
+            self.assertIn("Nghi dịch hụt", r_aud.stdout)
+            self.assertIn("Nghi chép nguyên câu tiếng Anh", r_aud.stdout)
+            self.assertNotIn("#6:", r_aud.stdout)
+            self.assertNotIn("Bashir Hamed", r_aud.stdout)
+
+    def test_audit_strict_pronouns_fails_missing_reply_line(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "A": {"name": "A", "gender": "M", "age": 30},
+                        "B": {"name": "B", "gender": "F", "age": 30},
+                    },
+                    "rules": [
+                        {"from": "A", "to": "B", "mode": "default", "self": ["tôi"], "addr": ["cô"]},
+                        {"from": "B", "to": "A", "mode": "default", "self": ["tôi"], "addr": ["anh"]},
+                    ],
+                }) + "\n```\n",
+                encoding="utf-8",
+            )
+            orig = d / "ep.eng.srt"
+            vi = d / "ep.vi.srt"
+            dmap = d / "dialogue_map.json"
+            orig.write_text("1\r\n00:00:01,000 --> 00:00:03,000\r\n- Hey.\r\n- Bye.\r\n", encoding="utf-8", newline="")
+            vi.write_text("1\r\n00:00:01,000 --> 00:00:03,000\r\nChào cô.\r\n", encoding="utf-8", newline="")
+            dmap.write_text(json.dumps({
+                "scenes": [{"id": "S01", "mode": "default", "present": ["A", "B"]}],
+                "lines": {"1": {"scene": "S01", "from": "A", "to": "B", "reply_from": "B", "reply_to": "A", "confidence": "high"}},
+            }), encoding="utf-8")
+            res = run_cli(
+                SRT_TOOL_PATH, "audit", str(vi), "--orig", str(orig),
+                "--pronouns", str(dmap), "--spec", str(spec), "--strict-pronouns",
+            )
+            self.assertEqual(res.returncode, 1, res.stdout)
+            self.assertIn("2 lượt nói nhưng phụ đề chỉ có 1 dòng", res.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

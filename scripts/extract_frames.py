@@ -10,6 +10,7 @@ số block + timestamp để giảm mạnh số lượt đọc ảnh và token.
 from __future__ import annotations
 
 import argparse
+import bisect
 import json
 import os
 import re
@@ -21,32 +22,19 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import srt_tool  # noqa: E402
+
 TIMESTAMP_RE = re.compile(
     r"^(\d+:\d{2}:\d{2}[,.]\d{3})\s*-->\s*(\d+:\d{2}:\d{2}[,.]\d{3})"
 )
-CREDIT_RE = re.compile(
-    r"captioning sponsored by|captioned by|media access group|wgbh\.org|access\.wgbh\.org|subtitles by",
-    re.I,
-)
+CREDIT_RE = srt_tool.CREDIT_RE
 GRID_RE = re.compile(r"^(\d+)x(\d+)$", re.I)
-PRONOUN_RISK_TITLE_RE = re.compile(
-    r"\b(?:mr|mrs|ms|dr|prof|sir|ma['’]am|boss|dad|mom|mommy|mother|father|son|daughter|honey|babe|partner|chief|captain|detective|judge|your\s+honor|officer|sarge|agent|director|senator|general)\b\.?",
-    re.I,
-)
-VOCATIVE_STOPWORDS = frozenset({
-    "well", "yeah", "yes", "no", "nope", "nah", "hey", "hi", "hello", "bye",
-    "oh", "ah", "uh", "um", "wait", "look", "listen", "please", "sorry", "okay",
-    "ok", "sure", "right", "actually", "maybe", "honestly", "seriously", "really",
-    "because", "when", "if", "but", "and", "so", "now", "then", "here", "there",
-    "today", "tonight", "tomorrow", "yesterday", "thanks", "thank", "god", "jesus",
-    "christ", "hell", "damn", "fine", "good", "great", "true", "wrong", "come",
-    "stop", "help", "hold", "stay", "tell", "give", "take", "make", "just",
-    "still", "sir", "boss", "doctor", "agent", "dad", "mom", "honey", "babe",
-    "man", "dude", "guy", "guys", "folks", "people", "everyone", "everybody",
-    "someone", "anybody", "nobody", "what", "who", "where", "why", "how",
-})
-VOCATIVE_LEAD_RE = re.compile(r"(?:^|[.?!]\s+|-\s+)([A-Z][a-z]{2,15}),\s")
-VOCATIVE_TAIL_RE = re.compile(r",\s+([A-Z][a-z]{2,15})[.?!](?:\s|$)")
+PRONOUN_RISK_TITLE_RE = srt_tool.PRONOUN_RISK_TITLE_RE
+VOCATIVE_STOPWORDS = srt_tool.VOCATIVE_STOPWORDS
+parse_ms = srt_tool.parse_ms
+configure_utf8_console = srt_tool.configure_utf8_console
+has_vocative_cue = srt_tool.has_vocative_cue
 
 FONT_CANDIDATES = (
     "C:/Windows/Fonts/consola.ttf",
@@ -66,18 +54,6 @@ class SubtitleBlock:
     text: str
     start_ms: int = 0
     end_ms: int = 0
-
-
-def parse_ms(ts: str) -> int:
-    h, m, s, ms = map(int, re.split(r"[:.,]", ts.strip()))
-    return ((h * 60 + m) * 60 + s) * 1000 + ms
-
-
-def configure_utf8_console() -> None:
-    """Đảm bảo in đường dẫn có dấu tiếng Việt không lỗi encoding trên Windows."""
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8", errors="replace")
 
 
 def check_ffmpeg() -> str:
@@ -212,14 +188,6 @@ def is_multi_speaker_block(text: str) -> bool:
     return bool(re.match(r"^(?:both|all)\s*:", plain, re.I))
 
 
-def has_vocative_cue(plain: str) -> bool:
-    for pat in (VOCATIVE_LEAD_RE, VOCATIVE_TAIL_RE):
-        for m in pat.finditer(plain):
-            if m.group(1).lower() not in VOCATIVE_STOPWORDS:
-                return True
-    return False
-
-
 def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> list[str]:
     risks: list[str] = []
     plain = re.sub(r"</?i>", "", text).strip()
@@ -237,7 +205,10 @@ def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> lis
 def _has_cut_between(prev_end_ms: int, cur_start_ms: int, shot_cuts_ms: list[int] | None) -> bool:
     if not shot_cuts_ms:
         return False
-    return any(prev_end_ms - 150 <= c <= cur_start_ms + 200 for c in shot_cuts_ms)
+    lo = prev_end_ms - 150
+    hi = cur_start_ms + 200
+    pos = bisect.bisect_left(shot_cuts_ms, lo)
+    return pos < len(shot_cuts_ms) and shot_cuts_ms[pos] <= hi
 
 
 def select_smart_blocks(
@@ -257,6 +228,8 @@ def select_smart_blocks(
     """
     if not blocks:
         return []
+    if shot_cuts_ms:
+        shot_cuts_ms = sorted(shot_cuts_ms)
     selected = [blocks[0]]
     since_last = 0
     scene_turn = 1
@@ -289,6 +262,8 @@ def build_scenes(
     """Gom nhóm block thoại thành danh sách cảnh theo khoảng nghỉ >= scene_gap_ms (hoặc cú cắt máy --shots)."""
     if not blocks:
         return []
+    if shot_cuts_ms:
+        shot_cuts_ms = sorted(shot_cuts_ms)
     groups: list[list[tuple[SubtitleBlock, int | None]]] = [[(blocks[0], None)]]
     for prev, cur in zip(blocks, blocks[1:]):
         gap_ms = cur.start_ms - prev.end_ms
@@ -326,8 +301,8 @@ def is_non_dialogue(text: str) -> bool:
 
 
 def clean_stale_outputs(output_dir: Path) -> None:
-    """Xóa ảnh frame_*.jpg và grid_*.jpg cũ trong thư mục đầu ra."""
-    for pattern in ("frame_*.jpg", "grid_*.jpg"):
+    """Xóa ảnh frame_*.jpg, grid_*.jpg và zoom_*.jpg cũ trong thư mục đầu ra."""
+    for pattern in ("frame_*.jpg", "grid_*.jpg", "zoom_*.jpg"):
         for old_file in output_dir.glob(pattern):
             if old_file.is_file():
                 old_file.unlink()
@@ -640,7 +615,7 @@ def write_frames_manifest(
             if isinstance(existing, dict):
                 data["sheets"] = list(existing.get("sheets") or [])
                 data["frames"] = list(existing.get("frames") or [])
-                if existing.get("scenes") and not scenes:
+                if existing.get("scenes"):
                     data["scenes"] = list(existing["scenes"])
                 if existing.get("grid"):
                     data["grid"] = existing["grid"]
@@ -707,7 +682,14 @@ def main() -> int:
         if not sp.is_file():
             print(f"Lỗi: Không tìm thấy file --shots: {sp}", file=sys.stderr)
             return 1
-        shot_cuts_ms = [int(c) for c in (json.loads(sp.read_text(encoding="utf-8-sig")).get("cuts_ms") or [])]
+        try:
+            shots_obj = json.loads(sp.read_text(encoding="utf-8-sig"))
+            if not isinstance(shots_obj, dict):
+                raise ValueError("shot_cuts.json phải là JSON object.")
+            shot_cuts_ms = sorted(int(c) for c in (shots_obj.get("cuts_ms") or []))
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"Lỗi đọc --shots: {exc}", file=sys.stderr)
+            return 1
 
     scenes = build_scenes(filtered, scene_gap_ms=args.scene_gap, shot_cuts_ms=shot_cuts_ms)
     effective_keyframes = False if args.verify_scenes else args.keyframes_only
@@ -833,7 +815,7 @@ def main() -> int:
         return 1
 
     elapsed = time.perf_counter() - t0
-    manifest_scenes = None if (args.start_block or args.end_block or args.verify_scenes) else scenes
+    manifest_scenes = None if (args.start_block or args.end_block) else scenes
 
     if grid:
         cols, rows = grid
@@ -862,6 +844,7 @@ def main() -> int:
                 created_sheets.append(sheet_path)
                 sheet_entries.append({
                     "file": sheet_name,
+                    "grid": f"{cols}x{rows}",
                     "blocks": [b.index for b, _, _ in group],
                     "start_block": first_idx,
                     "end_block": last_idx,

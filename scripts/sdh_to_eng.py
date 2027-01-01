@@ -269,16 +269,18 @@ def clean_sdh_blocks(blocks: list[srt_tool.SrtBlock]) -> tuple[list[srt_tool.Srt
     return out, stats
 
 
-def extract_stream(ffmpeg: str, mkv_path: Path, stream_index: int, out_srt: Path) -> None:
+def extract_stream(ffmpeg: str, mkv_path: Path, stream_index: int, out_srt: Path, codec: str = "") -> None:
+    sub_codec = "copy" if codec.lower() in ("subrip", "srt") else "srt"
     cmd = [
         ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
         "-i", str(mkv_path),
         "-map", f"0:{stream_index}",
-        "-c:s", "srt",
+        "-c:s", sub_codec,
         str(out_srt),
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", check=False)
     if proc.returncode != 0 or not out_srt.is_file() or out_srt.stat().st_size == 0:
+        out_srt.unlink(missing_ok=True)
         raise RuntimeError(f"Không tách được stream={stream_index} từ {mkv_path.name}: {proc.stderr.strip()}")
 
 
@@ -298,11 +300,12 @@ def process_mkv(
     target_eng = out_eng if out_eng is not None else mkv_path.with_suffix(".eng.srt")
     idx = int(chosen["index"])
 
+    codec = str(chosen.get("codec_name") or "")
     if kind == "clean":
         print(f"[CLEAN ENG] {mkv_path.name} :: chọn {srt_tool.stream_label(chosen)} -> {target_eng.name}")
         if not dry_run:
             target_eng.parent.mkdir(parents=True, exist_ok=True)
-            extract_stream(ffmpeg, mkv_path, idx, target_eng)
+            extract_stream(ffmpeg, mkv_path, idx, target_eng, codec)
         return 0
 
     sdh_path = (
@@ -318,31 +321,33 @@ def process_mkv(
         return 0
 
     target_eng.parent.mkdir(parents=True, exist_ok=True)
-    extract_stream(ffmpeg, mkv_path, idx, sdh_path)
-    if chosen.get("start_time") is not None:
-        sub_ms = srt_tool._parse_sec_ms(chosen.get("start_time"))
-        if sub_ms is not None and abs(sub_ms) > 20:
-            print(
-                f"  [WARN] Track SDH có start_time={chosen.get('start_time')}s ({sub_ms:+d}ms). "
-                f"Kiểm tra đồng bộ với video bằng `sync-check` trước khi dịch!",
-                file=sys.stderr,
-            )
-    blocks, _, _ = srt_tool.read_srt(sdh_path)
-    cleaned, stats = clean_sdh_blocks(blocks)
-    if not cleaned:
-        print(f"[FAIL] {mkv_path.name}: sau khi lọc SDH không còn dòng thoại nào.", file=sys.stderr)
-        return 1
-    srt_tool.write_srt(target_eng, cleaned)
-    print(
-        f"  -> {target_eng.name}: {stats['in_blocks']} -> {stats['out_blocks']} block "
-        f"(bỏ {stats['dropped_empty_or_sdh']} SDH rỗng, {stats['dropped_music']} nhạc, {stats['dropped_credits']} credit; "
-        f"lọc {stats['removed_cues']} cue, {stats['removed_labels']} nhãn người nói)"
-    )
-    if delete_sdh_now and sdh_path.is_file():
-        sz = sdh_path.stat().st_size
-        sdh_path.unlink()
-        print(f"  [DELETED] {sdh_path.name} ({sz} B)")
-    return 0
+    try:
+        extract_stream(ffmpeg, mkv_path, idx, sdh_path, codec)
+        if chosen.get("start_time") is not None:
+            sub_ms = srt_tool._parse_sec_ms(chosen.get("start_time"))
+            if sub_ms is not None and abs(sub_ms) > 20:
+                print(
+                    f"  [WARN] Track SDH có start_time={chosen.get('start_time')}s ({sub_ms:+d}ms). "
+                    f"Kiểm tra đồng bộ với video bằng `sync-check` trước khi dịch!",
+                    file=sys.stderr,
+                )
+        blocks, _, _ = srt_tool.read_srt(sdh_path)
+        cleaned, stats = clean_sdh_blocks(blocks)
+        if not cleaned:
+            print(f"[FAIL] {mkv_path.name}: sau khi lọc SDH không còn dòng thoại nào.", file=sys.stderr)
+            return 1
+        srt_tool.write_srt(target_eng, cleaned)
+        print(
+            f"  -> {target_eng.name}: {stats['in_blocks']} -> {stats['out_blocks']} block "
+            f"(bỏ {stats['dropped_empty_or_sdh']} SDH rỗng, {stats['dropped_music']} nhạc, {stats['dropped_credits']} credit; "
+            f"lọc {stats['removed_cues']} cue, {stats['removed_labels']} nhãn người nói)"
+        )
+        return 0
+    finally:
+        if delete_sdh_now and sdh_path.is_file():
+            sz = sdh_path.stat().st_size
+            sdh_path.unlink()
+            print(f"  [DELETED] {sdh_path.name} ({sz} B)")
 
 
 def process_sdh_file(sdh_path: Path, out_eng: Path | None, delete_sdh_now: bool, dry_run: bool) -> int:

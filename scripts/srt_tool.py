@@ -54,12 +54,14 @@ PRONOUN_BEFORE_SKIP = (
     r"(?<!chúng )(?<!tụi )(?<!bọn )(?<!mấy )(?<!các )(?<!những )(?<!hai )(?<!ba )"
     r"(?<!một )(?<!đàn )(?<!người )(?<!đứa )(?<!thằng )(?<!con )(?<!quý )(?<!mẹ )"
     r"(?<!bố )(?<!tình )(?<!đồng )(?<!nhà )(?<!phụ )(?<!quốc )(?<!chính )(?<!thủ )"
-    r"(?<!công )(?<!mỹ )(?<!nữ )(?<!nam )(?<!bà )(?<!ông )(?<!anh )(?<!chị )(?<!tiếng )"
+    r"(?<!công )(?<!mỹ )(?<!nữ )(?<!nam )(?<!bà )(?<!ông )(?<!anh )(?<!chị )"
+    r"(?<!tiếng )(?<!nước )(?<!gốc )"
 )
 PRONOUN_AFTER_SKIP = (
     r"(?!\s+(?:ấy|ta|đó|kia|này|nọ|trai|gái|bé|nhỏ|già|trẻ|họ|chồng|vợ|ruột|"
     r"rể|dâu|chủ|lớn|cả|hàng|em|bạn|hùng|nội|ngoại|giáo|sĩ|bác|trưởng|phó|tộc|"
-    r"cô|bầu|đồ|thơ|chí|mình|lập|lạ|nào|ý|tâm|thích|giải|trọng|đích|con|đơn|độc|tiên|tổ)\b)"
+    r"cô|bầu|đồ|thơ|chí|mình|lập|lạ|nào|ý|tâm|thích|giải|trọng|đích|con|đơn|độc|"
+    r"tiên|tổ|đặc|đọng|quạnh|trời|cha|nàng|chàng)\b)"
 )
 QUOTED_SPAN_RE = re.compile(r'["“][^"”]*["”]')
 RESERVED_SPEAKER_IDS = frozenset({"UNKNOWN", "EXT", "CROWD", "VOICE", "BOTH", "ALL", "OFFSCREEN", "NARRATOR"})
@@ -215,6 +217,12 @@ def is_pure_music(text: str) -> bool:
     return bool(lines) and all("♪" in ln for ln in lines)
 
 
+def is_non_dialogue_block(text: str) -> bool:
+    """True nếu block rỗng, chỉ chứa nhạc thuần (♪) hoặc credit phụ đề."""
+    plain = strip_tags(text).strip()
+    return not plain or bool(CREDIT_RE.search(plain)) or is_pure_music(text)
+
+
 def clean_blocks(blocks: list[SrtBlock]) -> tuple[list[SrtBlock], int, int, int]:
     """Xóa block nhạc thuần, credit phụ đề và tách dòng nhạc khỏi block hỗn hợp."""
     out: list[SrtBlock] = []
@@ -345,6 +353,7 @@ def knuth_plass_break_2lines(
     Tối thiểu hóa: cân bằng + phạt top-heavy + thưởng dấu câu/liên từ
     + phạt cắt gãy từ ghép tiếng Việt/thuật ngữ spec + phạt rớt hư từ + phạt vượt CPL.
     """
+    flat = re.sub(r"\s+", " ", flat).strip()
     words = flat.split(" ")
     if len(words) < 2:
         return flat
@@ -356,11 +365,17 @@ def knuth_plass_break_2lines(
         starts.append(pos)
         pos += len(w) + 1
 
+    # Lọc nhanh bằng substring (C-level) trước khi chạy regex để tăng tốc đáng kể trên cả tập phim
+    flat_low = flat.lower()
     protected_spans: list[tuple[int, int, float]] = []
     for phrase in protected_phrases:
+        if phrase.lower() not in flat_low:
+            continue
         for pm in re.finditer(re.escape(phrase), flat, re.I):
             protected_spans.append((pm.start(), pm.end(), 45.0))
     for comp in (*VI_COMPOUNDS, *extra_compounds):
+        if comp.lower() not in flat_low:
+            continue
         for cm in re.finditer(rf"(?<!\w){re.escape(comp)}(?!\w)", flat, re.I):
             protected_spans.append((cm.start(), cm.end(), 40.0))
 
@@ -420,7 +435,7 @@ def wrap_single_text(
         # Không phá thẻ italic nội dòng phức tạp
         return text
 
-    flat = re.sub(r"\s*\n\s*", " ", inner).strip()
+    flat = re.sub(r"\s+", " ", inner).strip()
     if len(flat) <= max_line:
         return f"<i>{flat}</i>" if is_italic else flat
 
@@ -553,6 +568,9 @@ def cmd_wrap(args: argparse.Namespace) -> int:
             Path(args.spec) if args.spec else None,
             Path(args.terms) if args.terms else None,
         )
+        extra_compounds = load_extra_compounds(
+            Path(args.compound_dict) if getattr(args, "compound_dict", None) else None
+        )
     except (FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"Lỗi nạp cụm từ bảo vệ: {exc}", file=sys.stderr)
         return 1
@@ -561,7 +579,12 @@ def cmd_wrap(args: argparse.Namespace) -> int:
     rewrapped = 0
     out: list[SrtBlock] = []
     for b in blocks:
-        new_text = wrap_single_text(b.text, max_line=args.max_line, protected_phrases=protected)
+        new_text = wrap_single_text(
+            b.text,
+            max_line=args.max_line,
+            protected_phrases=protected,
+            extra_compounds=extra_compounds,
+        )
         if "\n" in b.text and "\n" not in new_text:
             unwrapped += 1
         elif new_text != b.text:
@@ -789,9 +812,16 @@ def load_dialogue_map(path: Path) -> dict:
 
 
 def _match_pronoun_term(term: str, text: str) -> bool:
-    escaped = re.escape(term.strip())
-    pat = rf"(?<!\w){escaped}(?!\w){THIRD_PERSON_AFTER_RE}"
-    return bool(re.search(pat, text, re.I))
+    cleaned = QUOTED_SPAN_RE.sub(" ", text)
+    raw = term.strip()
+    if not raw:
+        return False
+    escaped = re.escape(raw)
+    if raw.lower() in DIRECT_PRONOUN_WORDS:
+        pat = rf"{PRONOUN_BEFORE_SKIP}(?<!\w){escaped}(?!\w){PRONOUN_AFTER_SKIP}"
+    else:
+        pat = rf"(?<!\w){escaped}(?!\w){THIRD_PERSON_AFTER_RE}"
+    return bool(re.search(pat, cleaned, re.I))
 
 
 def _map_vi_block_to_orig_indices(
@@ -924,9 +954,12 @@ def check_pronouns(
         turns: list[tuple[str, str, str]] = []
         if has_reply:
             if len(raw_lines) < 2:
-                warnings.append(
-                    f"Block {vb.index} (gốc #{ref_idx}): dialogue_map có 2 lượt nói nhưng phụ đề chỉ có {len(raw_lines)} dòng."
+                msg = (
+                    f"Block {vb.index} (gốc #{ref_idx}): dialogue_map có 2 lượt nói "
+                    f"nhưng phụ đề chỉ có {len(raw_lines)} dòng."
                 )
+                warnings.append(msg)
+                strict_issues.append(msg)
                 continue
             if entry.get("from") and entry.get("to"):
                 turns.append((str(entry["from"]), str(entry["to"]), raw_lines[0]))
@@ -1277,14 +1310,23 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                 if s or a:
                     tag_parts.append(f"xưng={s} gọi={a}")
         if entry.get("reply_from") and entry.get("reply_to"):
-            tag_parts.append(f"đáp={entry['reply_from']}→{entry['reply_to']}")
+            rf_s, rt_s = str(entry["reply_from"]), str(entry["reply_to"])
+            rep_part = f"đáp={rf_s}→{rt_s}"
+            if matrix:
+                rep_rule = resolve_pronoun_rule(matrix, rf_s, rt_s, mode=mode, block_idx=b.index)
+                if rep_rule:
+                    rs = "/".join(str(x) for x in (rep_rule.get("self") or []))
+                    ra = "/".join(str(x) for x in (rep_rule.get("addr") or []))
+                    if rs or ra:
+                        rep_part += f" xưng={rs} gọi={ra}"
+            tag_parts.append(rep_part)
         return " | ".join(tag_parts)
 
     def render_batch(batch_idx: int, group: list[SrtBlock], ctx_blocks: list[SrtBlock]) -> str:
         header = (
             f"# Batch {batch_idx}/{len(batches)} "
             f"(blocks {group[0].index}-{group[-1].index}, {len(group)} items, "
-            f"skipped {skipped} music/credit)"
+            f"skipped {skipped} music/credit — dịch đủ {len(group)} block, không bỏ null/\"\")"
         )
         lines = [header]
 
@@ -1303,19 +1345,21 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                                 lines.append(f"#   Voice[{ch}]: " + " | ".join(str(s) for s in samples[-2:]))
                         if mem.get("terms_delta"):
                             lines.append("#   Recent terms: " + ", ".join(str(t) for t in mem["terms_delta"][-12:]))
-                except json.JSONDecodeError:
-                    pass
+                except json.JSONDecodeError as exc:
+                    print(f"[WARN] Không đọc được --memory ({mem_p.name}): {exc}", file=sys.stderr)
 
         # Khối nhận diện nhân vật & bảng rút gọn các cặp A→B xuất hiện trong batch này
         if dmap and matrix:
             active_chars: set[str] = set()
-            active_rules: dict[tuple[str, str, str], dict] = {}
+            active_rules: dict[tuple[str, str, str, str], dict] = {}
             batch_unverified: list[int] = []
             for b in group:
                 entry = lines_map.get(b.index)
                 if not entry or not (entry.get("from") and entry.get("to")):
                     batch_unverified.append(b.index)
                     continue
+                if entry.get("multi_speaker") and not (entry.get("reply_from") and entry.get("reply_to")):
+                    batch_unverified.append(b.index)
                 if str(entry.get("confidence") or "").strip().lower() in ("low", "pending"):
                     batch_unverified.append(b.index)
                 sc = scenes_by_id.get(str(entry.get("scene") or ""), {})
@@ -1329,7 +1373,7 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                         active_chars.add(str(pt).upper())
                         rule = resolve_pronoun_rule(matrix, str(pf), str(pt), mode=mode, block_idx=b.index)
                         if rule:
-                            active_rules[(str(pf).upper(), str(pt).upper(), mode)] = rule
+                            active_rules[(str(pf).upper(), str(pt).upper(), mode, str(rule.get("rule_key") or ""))] = rule
             chars_meta = matrix.get("characters") or {}
             anchor_lines = []
             for cid in sorted(active_chars):
@@ -1352,7 +1396,7 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                 lines.extend(anchor_lines)
             if active_rules:
                 lines.append("# Active pronoun rules (LOCKED — không đổi nếu không có biến cố):")
-                for (fr, to, mode), rule in sorted(active_rules.items()):
+                for (fr, to, mode, _rkey), rule in sorted(active_rules.items()):
                     s = "/".join(str(x) for x in (rule.get("self") or []))
                     a = "/".join(str(x) for x in (rule.get("addr") or []))
                     fb = ", ".join(
@@ -1360,9 +1404,12 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
                         for p in (rule.get("forbid") or [])
                     )
                     fb_str = f" | cấm: {fb}" if fb else ""
+                    br_str = ""
+                    if rule.get("from_block") is not None or rule.get("to_block") is not None:
+                        br_str = f", block {rule.get('from_block', '*')}..{rule.get('to_block', '*')}"
                     rsn = str(rule.get("change_reason") or rule.get("reason") or rule.get("event") or "").strip()
                     rsn_str = f" | lý do đổi: {rsn}" if rsn else ""
-                    lines.append(f"#   {fr}→{to} [{mode}]: tự xưng={s}, gọi={a}{fb_str}{rsn_str}")
+                    lines.append(f"#   {fr}→{to} [{mode}{br_str}]: tự xưng={s}, gọi={a}{fb_str}{rsn_str}")
             if matrix.get("unjustified_changes") or batch_unverified:
                 lines.append("# Pronoun lock warnings:")
                 for um in (matrix.get("unjustified_changes") or []):
@@ -1421,6 +1468,8 @@ def cmd_batch_dump(args: argparse.Namespace) -> int:
             for b in grp:
                 ent = lines_map.get(b.index)
                 if not ent or not (ent.get("from") and ent.get("to")):
+                    bad_blocks.append(b.index)
+                elif ent.get("multi_speaker") and not (ent.get("reply_from") and ent.get("reply_to")):
                     bad_blocks.append(b.index)
                 elif str(ent.get("confidence") or "").strip().lower() in ("low", "pending"):
                     bad_blocks.append(b.index)
@@ -1674,6 +1723,10 @@ def detect_silences(
         abs_s = start_ms + int(round(s_rel * 1000))
         abs_e = start_ms + int(round(float(e_str) * 1000))
         hits.append((abs_s, abs_e, float(d_str)))
+    if len(starts) > len(ends):
+        abs_s = start_ms + int(round(starts[-1] * 1000))
+        if end_ms - abs_s >= int(round(min_dur * 1000)):
+            hits.append((abs_s, end_ms, (end_ms - abs_s) / 1000.0))
     return hits
 
 
@@ -2007,9 +2060,28 @@ def cmd_build(args: argparse.Namespace) -> int:
             Path(args.spec) if args.spec else None,
             Path(args.terms) if args.terms else None,
         )
+        extra_compounds = load_extra_compounds(
+            Path(args.compound_dict) if getattr(args, "compound_dict", None) else None
+        )
     except (FileNotFoundError, json.JSONDecodeError) as exc:
         print(f"Lỗi nạp cụm từ bảo vệ: {exc}", file=sys.stderr)
         return 1
+
+    shots_data: dict | None = None
+    shots_path_str = getattr(args, "shots", None)
+    if shots_path_str and (getattr(args, "snap_shots", False) or getattr(args, "snap_2frame", False)):
+        sp = Path(shots_path_str).expanduser().resolve()
+        if not sp.is_file():
+            print(f"Lỗi: Không tìm thấy file --shots: {sp}", file=sys.stderr)
+            return 1
+        try:
+            loaded_shots = json.loads(sp.read_text(encoding="utf-8-sig"))
+            if not isinstance(loaded_shots, dict):
+                raise ValueError("shot_cuts.json phải là JSON object.")
+            shots_data = loaded_shots
+        except (ValueError, json.JSONDecodeError) as exc:
+            print(f"Lỗi đọc --shots: {exc}", file=sys.stderr)
+            return 1
 
     mkv_path: Path | None = None
     ffmpeg_bin: str | None = None
@@ -2025,7 +2097,11 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     eng_blocks, _, _ = read_srt(eng_path)
     eng_by_idx = {b.index: b for b in eng_blocks}
-    raw_data = json.loads(json_path.read_text(encoding="utf-8"))
+    try:
+        raw_data = json.loads(json_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        print(f"Lỗi đọc file JSON bản dịch: {exc}", file=sys.stderr)
+        return 1
     if not isinstance(raw_data, dict):
         print("Lỗi: File JSON phải là object.", file=sys.stderr)
         return 1
@@ -2109,6 +2185,35 @@ def cmd_build(args: argparse.Namespace) -> int:
             print(f"Lỗi: {err}", file=sys.stderr)
             return 1
 
+    # Dò silencedetect song song trước cho mọi thao tác split/rebalance thiếu `times`
+    prefetched_silences: dict[tuple[int, int], list[tuple[int, int, float]]] = {}
+    if ffmpeg_bin and mkv_path:
+        win_reqs: list[tuple[int, int]] = []
+        seen_wins: set[tuple[int, int]] = set()
+        for first_idx, (kind, item) in ops_by_first.items():
+            if kind not in ("split", "rebalance") or item.get("times") is not None:
+                continue
+            if kind == "split":
+                w = (eng_by_idx[first_idx].start_ms, eng_by_idx[first_idx].end_ms)
+            else:
+                grp = [eng_by_idx[i] for i in item["blocks"]]
+                w = (grp[0].start_ms, grp[-1].end_ms)
+            if w not in seen_wins:
+                seen_wins.add(w)
+                win_reqs.append(w)
+        if len(win_reqs) == 1:
+            ws, we = win_reqs[0]
+            prefetched_silences[(ws, we)] = detect_silences(ffmpeg_bin, mkv_path, ws, we, args.noise, args.min_dur)
+        elif len(win_reqs) > 1:
+            max_w = max(1, min(4, os.cpu_count() or 2, len(win_reqs)))
+            with ThreadPoolExecutor(max_workers=max_w) as pool:
+                futs = [
+                    ((ws, we), pool.submit(detect_silences, ffmpeg_bin, mkv_path, ws, we, args.noise, args.min_dur))
+                    for ws, we in win_reqs
+                ]
+                for key, fut in futs:
+                    prefetched_silences[key] = fut.result()
+
     def resolve_parts(start_ms: int, end_ms: int, item: dict) -> list[SrtBlock]:
         parts: list[str] = item["parts"]
         explicit_times = item.get("times")
@@ -2129,20 +2234,29 @@ def cmd_build(args: argparse.Namespace) -> int:
                         f"(thêm --allow-time-overflow nếu cố ý nới)."
                     )
         else:
-            silences = None
-            if ffmpeg_bin and mkv_path:
-                silences = detect_silences(ffmpeg_bin, mkv_path, start_ms, end_ms, args.noise, args.min_dur)
+            silences = prefetched_silences.get((start_ms, end_ms))
             windows = split_window_times(
                 start_ms, end_ms, parts, int(item.get("gap_ms", args.gap_ms)), silences
             )
         out_parts: list[SrtBlock] = []
         for (ws, we), ptext in zip(windows, parts):
-            txt = wrap_single_text(ptext, max_line=args.max_line, protected_phrases=protected) if args.auto_wrap else ptext
+            txt = (
+                wrap_single_text(
+                    ptext,
+                    max_line=args.max_line,
+                    protected_phrases=protected,
+                    extra_compounds=extra_compounds,
+                )
+                if args.auto_wrap
+                else ptext
+            )
             out_parts.append(SrtBlock(0, ws, we, txt))
         return out_parts
 
     out: list[SrtBlock] = []
     missing = []
+    empty_dialogue: list[tuple[int, str]] = []
+    speaker_drop_warns: list[str] = []
     skipped = 0
     rm_m_en = 0
     rm_c_en = 0
@@ -2150,6 +2264,8 @@ def cmd_build(args: argparse.Namespace) -> int:
     split_n = 0
     rebal_n = 0
     sync_warnings: list[str] = []
+    dialogue_en_total = sum(1 for eb in eng_blocks if not is_non_dialogue_block(eb.text))
+    dialogue_en_covered = 0
 
     try:
         for b in eng_blocks:
@@ -2157,6 +2273,7 @@ def cmd_build(args: argparse.Namespace) -> int:
                 kind, item = ops_by_first[b.index]
                 if kind == "merge":
                     grp = [eng_by_idx[i] for i in item["blocks"]]
+                    dialogue_en_covered += sum(1 for gb in grp if not is_non_dialogue_block(gb.text))
                     max_gap_in_grp = max(
                         (grp[k + 1].start_ms - grp[k].end_ms for k in range(len(grp) - 1)),
                         default=0,
@@ -2171,15 +2288,27 @@ def cmd_build(args: argparse.Namespace) -> int:
                             f"merge {item['blocks']} có thời lượng {total_dur}ms (> 8s)"
                         )
                     txt = str(item["text"]).strip()
+                    if any(is_multi_speaker(cb.text) for cb in clean_blocks(grp)[0]) and "\n" not in txt:
+                        speaker_drop_warns.append(
+                            f"merge {item['blocks']}: gốc có thoại 2 người nhưng bản dịch chỉ có 1 dòng"
+                        )
                     if args.auto_wrap:
-                        txt = wrap_single_text(txt, max_line=args.max_line, protected_phrases=protected)
+                        txt = wrap_single_text(
+                            txt,
+                            max_line=args.max_line,
+                            protected_phrases=protected,
+                            extra_compounds=extra_compounds,
+                        )
                     out.append(SrtBlock(grp[0].index, grp[0].start_ms, grp[-1].end_ms, txt))
                     merged_n += 1
                 elif kind == "split":
+                    if not is_non_dialogue_block(b.text):
+                        dialogue_en_covered += 1
                     out.extend(resolve_parts(b.start_ms, b.end_ms, item))
                     split_n += 1
                 else:
                     grp = [eng_by_idx[i] for i in item["blocks"]]
+                    dialogue_en_covered += sum(1 for gb in grp if not is_non_dialogue_block(gb.text))
                     out.extend(resolve_parts(grp[0].start_ms, grp[-1].end_ms, item))
                     rebal_n += 1
                 continue
@@ -2198,11 +2327,29 @@ def cmd_build(args: argparse.Namespace) -> int:
                 continue
             val = mapping[b.index]
             if val is None or not str(val).strip():
-                skipped += 1
+                if is_non_dialogue_block(b.text) or getattr(args, "allow_empty", False):
+                    skipped += 1
+                    continue
+                preview = re.sub(r"\s+", " ", strip_tags(b.text)).strip()
+                if len(preview) > 55:
+                    preview = preview[:52] + "..."
+                empty_dialogue.append((b.index, preview))
                 continue
             text = str(val).strip()
+            if not is_non_dialogue_block(b.text):
+                dialogue_en_covered += 1
+                en_clean_one, _, _, _ = clean_blocks([b])
+                if en_clean_one and is_multi_speaker(en_clean_one[0].text) and "\n" not in text:
+                    speaker_drop_warns.append(
+                        f"block {b.index}: gốc có thoại 2 người nhưng bản dịch chỉ có 1 dòng"
+                    )
             if args.auto_wrap:
-                text = wrap_single_text(text, max_line=args.max_line, protected_phrases=protected)
+                text = wrap_single_text(
+                    text,
+                    max_line=args.max_line,
+                    protected_phrases=protected,
+                    extra_compounds=extra_compounds,
+                )
             out.append(SrtBlock(b.index, b.start_ms, b.end_ms, text))
     except ValueError as exc:
         print(f"Lỗi chia timeline: {exc}", file=sys.stderr)
@@ -2210,6 +2357,15 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     if missing:
         print(f"Lỗi: Thiếu bản dịch cho {len(missing)} block: {missing[:20]}", file=sys.stderr)
+        return 1
+    if empty_dialogue:
+        print(
+            f"Lỗi: Có {len(empty_dialogue)} block thoại bị bỏ trống/null "
+            f"(dịch đủ hoặc thêm --allow-empty nếu cố ý bỏ):",
+            file=sys.stderr,
+        )
+        for idx, prev in empty_dialogue[:20]:
+            print(f"  #{idx:04d}: {prev!r}", file=sys.stderr)
         return 1
 
     if args.auto_clean:
@@ -2222,7 +2378,17 @@ def cmd_build(args: argparse.Namespace) -> int:
     if merged_n or split_n or rebal_n:
         print(f"Đã áp dụng thao tác: {merged_n} ghép, {split_n} tách, {rebal_n} tái cân bằng.")
 
-    # Kiểm tra an toàn thứ tự/chồng lấn trước khi ghi file
+    if shots_data is not None:
+        cuts = [int(c) for c in (shots_data.get("cuts_ms") or [])]
+        fps_val = float(shots_data.get("fps") or 23.976)
+        out, snapped_n, gapped_n = snap_blocks_to_shots(
+            out, cuts, fps=fps_val,
+            snap_shots=bool(getattr(args, "snap_shots", False)),
+            snap_2frame=bool(getattr(args, "snap_2frame", False)),
+        )
+        print(f"Đã snap chuẩn Netflix ({fps_val:.3f}fps): {snapped_n} cú cắt cảnh, {gapped_n} khe 2-frame.")
+
+    # Kiểm tra an toàn thứ tự/chồng lấn sau mọi bước chỉnh mốc (kể cả snap) trước khi ghi file
     prev_end = -1
     for pos, ob in enumerate(out, start=1):
         if ob.start_ms >= ob.end_ms:
@@ -2242,22 +2408,16 @@ def cmd_build(args: argparse.Namespace) -> int:
 
     for sw in sync_warnings:
         print(f"  [WARN] {sw}", file=sys.stderr)
-
-    shots_path_str = getattr(args, "shots", None)
-    if shots_path_str and (getattr(args, "snap_shots", False) or getattr(args, "snap_2frame", False)):
-        shots_data = json.loads(Path(shots_path_str).expanduser().resolve().read_text(encoding="utf-8-sig"))
-        cuts = [int(c) for c in (shots_data.get("cuts_ms") or [])]
-        fps_val = float(shots_data.get("fps") or 23.976)
-        out, snapped_n, gapped_n = snap_blocks_to_shots(
-            out, cuts, fps=fps_val,
-            snap_shots=bool(getattr(args, "snap_shots", False)),
-            snap_2frame=bool(getattr(args, "snap_2frame", False)),
-        )
-        print(f"Đã snap chuẩn Netflix ({fps_val:.3f}fps): {snapped_n} cú cắt cảnh, {gapped_n} khe 2-frame.")
+    for mw in speaker_drop_warns:
+        print(f"  [WARN] {mw}", file=sys.stderr)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     write_srt(out_path, out)
-    print(f"Đã xuất: {out_path} ({len(out)} block, bỏ qua {skipped} block rỗng/null, đánh số 1..{len(out)})")
+    cov_pct = (dialogue_en_covered * 100.0 / dialogue_en_total) if dialogue_en_total else 100.0
+    print(
+        f"Đã xuất: {out_path} ({len(out)} block, phủ thoại EN: {dialogue_en_covered}/{dialogue_en_total} "
+        f"({cov_pct:.1f}%), bỏ qua {skipped} block rỗng/null, đánh số 1..{len(out)})"
+    )
     return 0
 
 
@@ -2414,15 +2574,6 @@ def load_glossary_and_typos(
         if not p.is_file():
             raise FileNotFoundError(f"Không tìm thấy file spec: {p}")
         text = p.read_text(encoding="utf-8-sig")
-        for raw_block in GLOSSARY_FENCED_RE.findall(text):
-            data = json.loads(raw_block)
-            if isinstance(data, dict):
-                for k, v in (data.get("terms") or {}).items():
-                    vals = [str(x).strip() for x in v] if isinstance(v, list) else [str(v).strip()]
-                    terms[str(k).strip()] = [x for x in vals if x]
-                for tk, tv in (data.get("typos") or {}).items():
-                    typos[str(tk).strip()] = str(tv).strip()
-
         in_section = False
         for line in text.splitlines():
             heading = re.match(r"^#{1,6}\s+(.*)$", line)
@@ -2439,8 +2590,92 @@ def load_glossary_and_typos(
                 if len(en_key) >= 3:
                     clean_vi = [s.strip() for s in rhs_spans if s.strip()]
                     if clean_vi:
-                        terms.setdefault(en_key, clean_vi)
+                        terms[en_key] = clean_vi
+
+        for raw_block in GLOSSARY_FENCED_RE.findall(text):
+            data = json.loads(raw_block)
+            if isinstance(data, dict):
+                for k, v in (data.get("terms") or {}).items():
+                    vals = [str(x).strip() for x in v] if isinstance(v, list) else [str(v).strip()]
+                    terms[str(k).strip()] = [x for x in vals if x]
+                for tk, tv in (data.get("typos") or {}).items():
+                    typos[str(tk).strip()] = str(tv).strip()
     return terms, typos
+
+
+def find_translation_gaps(
+    vi_blocks: list[SrtBlock],
+    orig_clean: list[SrtBlock] | None,
+    terms: dict[str, list[str]] | None = None,
+) -> list[tuple[int, tuple[int, ...], str, str]]:
+    """Phát hiện dấu hiệu dịch hụt/bỏ sót dòng so với bản gốc tiếng Anh đã lọc nhạc/credit.
+
+    Trả về danh sách (vi_block_index, orig_indices, issue_type, detail):
+    - MISSING_SPEAKER_LINE: gốc có >= 2 dòng thoại '- ' nhưng bản dịch chỉ còn 1 dòng.
+    - UNDER_TRANSLATED: bản dịch ngắn bất thường (< 42%) kể cả khi xét ±1 block lân cận (lọc rebalance).
+    - UNTRANSLATED_COPY: giữ nguyên câu gốc >= 2 từ có từ thường tiếng Anh (bỏ qua tên riêng/số).
+    """
+    if not vi_blocks or not orig_clean:
+        return []
+    eb_map = {b.index: b for b in orig_clean}
+    known_keys = {k.lower() for k in (terms or {})}
+
+    groups: list[tuple[tuple[int, ...], list[SrtBlock]]] = []
+    for vb in vi_blocks:
+        idxs = tuple(_map_vi_block_to_orig_indices(vb, orig_clean))
+        if groups and groups[-1][0] == idxs:
+            groups[-1][1].append(vb)
+        else:
+            groups.append((idxs, [vb]))
+
+    hits: list[tuple[int, tuple[int, ...], str, str]] = []
+    for gi, (idxs, vlist) in enumerate(groups):
+        en_parts = [eb_map[i] for i in idxs if i in eb_map]
+        if not en_parts:
+            continue
+        en_txt = " ".join(re.sub(r"\s+", " ", strip_tags(x.text)).strip() for x in en_parts)
+        vi_txt = " ".join(re.sub(r"\s+", " ", strip_tags(x.text)).strip() for x in vlist)
+
+        if (
+            any(is_multi_speaker(x.text) for x in en_parts)
+            and len(vlist) == 1
+            and not is_multi_speaker(vlist[0].text)
+            and "\n" not in vlist[0].text
+        ):
+            hits.append((
+                vlist[0].index,
+                idxs,
+                "MISSING_SPEAKER_LINE",
+                f"gốc có thoại 2 người nhưng bản dịch chỉ còn 1 dòng (EN: {en_txt[:55]})",
+            ))
+
+        if len(en_txt) >= 40 and len(en_txt.split()) >= 7 and (len(vi_txt) / len(en_txt)) < 0.42:
+            lo_g = max(0, gi - 1)
+            hi_g = min(len(groups), gi + 2)
+            nb_en_idxs = sorted({i for k in range(lo_g, hi_g) for i in groups[k][0] if i in eb_map})
+            nb_en = " ".join(re.sub(r"\s+", " ", strip_tags(eb_map[i].text)).strip() for i in nb_en_idxs)
+            nb_vi = " ".join(
+                re.sub(r"\s+", " ", strip_tags(x.text)).strip()
+                for k in range(lo_g, hi_g) for x in groups[k][1]
+            )
+            if nb_en and (len(nb_vi) / len(nb_en)) < 0.65:
+                ratio = len(vi_txt) * 100.0 / len(en_txt)
+                hits.append((
+                    vlist[0].index,
+                    idxs,
+                    "UNDER_TRANSLATED",
+                    f"nghi dịch hụt ({len(vi_txt)}/{len(en_txt)} ký tự = {ratio:.0f}%, EN: {en_txt[:55]})",
+                ))
+
+        if len(en_txt.split()) >= 2 and en_txt.lower() == vi_txt.lower():
+            if en_txt.lower() not in known_keys and re.search(r"\b[a-z]{2,}\b", en_txt):
+                hits.append((
+                    vlist[0].index,
+                    idxs,
+                    "UNTRANSLATED_COPY",
+                    f"giữ nguyên câu gốc tiếng Anh: {en_txt[:55]}",
+                ))
+    return hits
 
 
 def run_submqm_qc(
@@ -2452,7 +2687,11 @@ def run_submqm_qc(
     min_dur_ms: int = 833,
 ) -> list[dict]:
     """Quét SubMQM tự động xuất danh sách cờ nhỏ gọn phục vụ lượt Reflect & Refine."""
+    orig_clean = clean_blocks(orig_blocks)[0] if orig_blocks else None
     orig_by_idx = {b.index: b for b in (orig_blocks or [])}
+    gap_by_vi: dict[int, list[dict]] = {}
+    for v_idx, _o_idxs, g_type, g_detail in find_translation_gaps(vi_blocks, orig_clean, terms):
+        gap_by_vi.setdefault(v_idx, []).append({"type": g_type, "detail": g_detail})
     flags: list[dict] = []
 
     for vb in vi_blocks:
@@ -2462,6 +2701,7 @@ def run_submqm_qc(
         dur_s = dur_ms / 1000.0
         cps = len(flat) / dur_s
         block_issues: list[dict] = []
+        block_issues.extend(gap_by_vi.get(vb.index) or [])
 
         if cps > max_cps and len(flat) > 10:
             target_chars = max(8, int(math.floor(dur_s * 20.0)))
@@ -2491,7 +2731,10 @@ def run_submqm_qc(
             for en_term, vi_opts in terms.items():
                 if not re.search(rf"(?<!\w){re.escape(en_term)}(?!\w)", en_text, re.I):
                     continue
-                if not any(opt.lower() in flat.lower() for opt in vi_opts):
+                if not any(
+                    re.search(rf"(?<!\w){re.escape(opt)}(?!\w)", flat, re.I)
+                    for opt in vi_opts
+                ):
                     block_issues.append({
                         "type": "GLOSSARY_MISS",
                         "detail": f"gốc có '{en_term}', VI thiếu: {' / '.join(vi_opts)}",
@@ -2580,6 +2823,10 @@ def snap_blocks_to_shots(
                     gapped += 1
             elif two_f < gap <= eleven_f:
                 target = b.start_ms - two_f
+                if snap_shots and sorted_cuts:
+                    pos_c = bisect.bisect_right(sorted_cuts, a.end_ms)
+                    if pos_c < len(sorted_cuts) and sorted_cuts[pos_c] <= b.start_ms:
+                        target = min(target, sorted_cuts[pos_c] - two_f)
                 if target > a.end_ms:
                     a.end_ms = target
                     gapped += 1
@@ -2695,8 +2942,8 @@ def cmd_memory_update(args: argparse.Namespace) -> int:
             loaded = json.loads(mem_p.read_text(encoding="utf-8-sig"))
             if isinstance(loaded, dict):
                 mem.update(loaded)
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as exc:
+            print(f"[WARN] Không đọc được {mem_p.name} ({exc}) — tạo lại bộ nhớ mới.", file=sys.stderr)
 
     mem["episode_count"] = int(mem.get("episode_count", 0)) + 1
     if args.summary:
@@ -2705,10 +2952,16 @@ def cmd_memory_update(args: argparse.Namespace) -> int:
     if args.terms_added:
         existing_terms = list(mem.get("terms_delta") or [])
         seen = {t.lower() for t in existing_terms}
-        raw_t = Path(args.terms_added)
+        is_terms_file = False
+        if "," not in args.terms_added and len(args.terms_added) < 250:
+            try:
+                raw_t = Path(args.terms_added)
+                is_terms_file = raw_t.is_file()
+            except OSError:
+                is_terms_file = False
         new_items = (
-            [ln.strip() for ln in raw_t.read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
-            if raw_t.is_file()
+            [ln.strip() for ln in Path(args.terms_added).read_text(encoding="utf-8-sig").splitlines() if ln.strip()]
+            if is_terms_file
             else [x.strip() for x in args.terms_added.split(",") if x.strip()]
         )
         for item in new_items:
@@ -2758,6 +3011,12 @@ def cmd_sync_check(args: argparse.Namespace) -> int:
         print("Lỗi: Không tìm thấy file video hoặc phụ đề.", file=sys.stderr)
         return 1
 
+    if args.step_ms <= 0 or args.max_offset < 0 or args.window_sec <= 0 or args.samples < 1:
+        print(
+            "Lỗi: yêu cầu --step-ms > 0, --max-offset >= 0, --window-sec > 0, --samples >= 1.",
+            file=sys.stderr,
+        )
+        return 1
     blocks, _, _ = read_srt(srt_path)
     clean, _, _, _ = clean_blocks(blocks)
     if not clean:
@@ -3138,6 +3397,17 @@ def cmd_audit(args: argparse.Namespace) -> int:
                     f"-> quý cuối={al['last_q_diff_ms']:+d}ms (Δ={al['drift_ms']:+d}ms)!"
                 )
                 (errors if args.strict_sync else warnings).append(msg)
+            gap_hits = find_translation_gaps(blocks, orig_clean)
+            ms_drops = [f"#{vi_i}: {det}" for vi_i, _oi, gt, det in gap_hits if gt == "MISSING_SPEAKER_LINE"]
+            under_hits = [f"#{vi_i}: {det}" for vi_i, _oi, gt, det in gap_hits if gt == "UNDER_TRANSLATED"]
+            copy_hits = [f"#{vi_i}: {det}" for vi_i, _oi, gt, det in gap_hits if gt == "UNTRANSLATED_COPY"]
+            if ms_drops:
+                msg = f"Nghi bỏ sót lượt người nói thứ 2 ({len(ms_drops)}): " + "; ".join(ms_drops[:6])
+                (errors if args.strict_sync else warnings).append(msg)
+            if under_hits:
+                warnings.append(f"Nghi dịch hụt ({len(under_hits)}): " + "; ".join(under_hits[:6]))
+            if copy_hits:
+                warnings.append(f"Nghi chép nguyên câu tiếng Anh ({len(copy_hits)}): " + "; ".join(copy_hits[:6]))
 
     long_dur = [b.index for b in blocks if (b.end_ms - b.start_ms) > 9000]
     if long_dur:
@@ -3262,6 +3532,7 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--max-line", type=int, default=42)
     pw.add_argument("--spec", help="File đặc tả specs/<phim>.spec.md để nạp cụm từ bảo vệ ngắt dòng")
     pw.add_argument("--terms", help="File text/JSON liệt kê cụm từ bảo vệ ngắt dòng")
+    pw.add_argument("--compound-dict", help="File text/JSON bổ sung từ ghép tiếng Việt bảo vệ ngắt dòng")
     pw.add_argument("--in-place", action="store_true")
     pw.add_argument("--out")
     pw.set_defaults(func=cmd_wrap)
@@ -3295,10 +3566,12 @@ def build_parser() -> argparse.ArgumentParser:
     pb.add_argument("--mkv", help="File .mkv để tự dò khoảng lặng silencedetect khi split/rebalance")
     pb.add_argument("--spec", help="File đặc tả specs/<phim>.spec.md để nạp cụm từ bảo vệ ngắt dòng")
     pb.add_argument("--terms", help="File text/JSON liệt kê cụm từ bảo vệ ngắt dòng")
+    pb.add_argument("--compound-dict", help="File text/JSON bổ sung từ ghép tiếng Việt bảo vệ ngắt dòng")
     pb.add_argument("--gap-ms", type=int, default=100, help="Khe hở mặc định (ms) khi split/rebalance (mặc định: 100)")
     pb.add_argument("--noise", type=int, default=-28, help="Ngưỡng dB cho silencedetect khi truyền --mkv")
     pb.add_argument("--min-dur", type=float, default=0.10, help="Độ dài tối thiểu khoảng lặng (giây)")
     pb.add_argument("--allow-time-overflow", action="store_true", help="Cho phép explicit 'times' nới vượt biên block gốc")
+    pb.add_argument("--allow-empty", action="store_true", help="Cho phép bỏ qua block thoại có giá trị rỗng/null trong JSON")
     pb.add_argument("--shots", help="File shot_cuts.json từ lệnh shot-cuts")
     pb.add_argument("--snap-shots", action="store_true", help="Snap biên cue cách cú cắt 1–11 frame chuẩn Netflix")
     pb.add_argument("--snap-2frame", action="store_true", help="Khép khe micro-gap về tối thiểu 2 frame chuẩn Netflix")
