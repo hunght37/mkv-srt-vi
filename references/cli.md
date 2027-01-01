@@ -316,7 +316,7 @@ Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu t
 
 ## 3. `scripts/mux_vi_and_cleanup.py`
 
-Cần **`mkvmerge`** (thuộc bộ [MKVToolNix](https://mkvtoolnix.download/)). Sau khi dịch và kiểm tra `audit` hoàn tất, script tự động:
+Cần **`mkvmerge`** (thuộc bộ [MKVToolNix](https://mkvtoolnix.download/)). **Bắt buộc mặc định** ngay sau khi dịch xong và kiểm tra `audit` đạt (chỉ bỏ qua khi người dùng yêu cầu rõ; nếu thiếu `mkvmerge` thì giữ `.vi.srt` và báo rõ lệnh cài). Script tự động:
 1. Chỉ chọn các file `.mkv` đã có file `.vi.srt` tương ứng (dung lượng `> 0`).
 2. Xóa các file `.eng.srt` đã tách (trừ khi đặt `--keep-eng-srt`).
 3. Gỡ toàn bộ track phụ đề `SDH` / `HI` / `CC` / `hearing_impaired`, giữ track phụ đề gốc thường (tắt mặc định) và mux `.vi.srt` (`language=vie`, mặc định) vào file `.mkv` mới tại `--out-dir` (không ghi đè `.mkv` gốc).

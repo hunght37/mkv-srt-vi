@@ -32,7 +32,7 @@ Dịch phụ đề thuần văn bản thường nhầm **người nói, giới t
 | **Ngắt dòng Knuth–Plass DP & Discourse Memory** | `wrap` / `build` tối ưu ngắt 2 dòng kiểu **Knuth–Plass DP** (tránh cắt gãy từ ghép tiếng Việt & thuật ngữ spec, chống rớt hư từ cuối dòng 1, ưu tiên kim tự tháp ngược). `memory-update` + `batch-dump --memory` duy trì tóm tắt, 5 câu cuối, câu mẫu giọng từng nhân vật và thuật ngữ mới xuyên suốt các tập. |
 | **Dịch 2 lượt, `init-dialogue-map` & SubMQM `qc`** | `init-dialogue-map` dựng khung `dialogue_map.json` đủ **`100%`** block thoại kèm `risks` & gợi ý `name_hits` (`confidence: "pending"`). `batch-dump --strict-map` chặn dịch khi còn block chưa khóa, in **`# Character visual anchors:`**, **`# Active pronoun rules (LOCKED):`**, `[CTX]` và nhãn `<Sxx mode \| A→B>`. Lượt **6C `qc`** quét `HIGH_CPS`, `TOO_SHORT < 833ms`, `GLOSSARY_MISS`, `TYPO_SOURCE`, `CALQUE_STYLE`, `ASCII_LEAK`. |
 | **Kiểm soát chất lượng chặt chẽ** | `audit --orig --mkv --pronouns --strict-pronouns` kiểm tra đồng bộ **toàn tập** (độ phủ, block sót/mồ côi, lệch trung vị, độ trôi quý đầu → cuối, độ dài `.mkv`), **khóa cứng xưng hô toàn diện** (`forbid`, **allow-list đại từ ngôi 1/2** bỏ qua ngôi 3 / từ ghép / trích dẫn / `<chức danh> <Tên người khác>`, **trôi xuyên cảnh toàn tập**, `change_reason`, độ phủ `dialogue_map` `100%`, nhân vật lạ, lệch `present` cảnh, `confidence: low/pending`), liên tục `1..N`, chồng lấn, thẻ `<i>`, sót `♪`/credit, `> 2` dòng, `> 42` ký tự. |
-| **Dọn dẹp & đóng gói MKV sạch** | `mux_vi_and_cleanup.py` tự xóa `.eng.srt` đã tách của các tập đã dịch xong, gỡ track `SDH`/`HI`/`CC` có sẵn trong `.mkv`, giữ sub Anh thường (tắt mặc định) và mux `.vi.srt` (`vie`, mặc định) sang thư mục đầu ra bằng `mkvmerge`. |
+| **Dọn dẹp & mux MKV sạch (bắt buộc mặc định)** | Sau mỗi tập/phim đạt `audit`, `mux_vi_and_cleanup.py` tự xóa `.eng.srt` đã tách, gỡ track `SDH`/`HI`/`CC` có sẵn trong `.mkv`, giữ sub Anh thường (tắt mặc định) và mux `.vi.srt` (`vie`, mặc định) sang `<src-dir>/mux` bằng `mkvmerge`. |
 | **Không phụ thuộc thư viện ngoài** | Toàn bộ mã nguồn và `56` unit/integration test chỉ dùng **Python stdlib** + `ffmpeg` / `ffprobe` *(tùy chọn `mkvmerge` cho bước mux cuối)*. |
 
 ## Quy trình hoạt động
@@ -45,7 +45,7 @@ flowchart LR
     D --> E["5. Lượt 6A: init-dialogue-map<br/>& khóa A→B, present, confidence"]
     E --> F["6. Lượt 6B: batch-dump --strict-map<br/>≤ 100 + anchors + [CTX] + memory"]
     F --> G["7. build (Knuth–Plass DP) + qc<br/>+ audit --strict-sync --strict-pronouns"]
-    G --> H["8. memory-update + (tùy chọn)<br/>mux_vi_and_cleanup (gỡ SDH)"]
+    G --> H["8. memory-update + (bắt buộc)<br/>mux_vi_and_cleanup (gỡ SDH)"]
 ```
 
 ## Chỉ số đo thực tế (`v1.3.0` → `v1.4.0`, Khóa cứng nhận diện & xưng hô)
@@ -111,13 +111,13 @@ flowchart LR
 Cài vào thư mục skills của dự án (khuyến nghị, bám đúng bản phát hành mới nhất):
 
 ```bash
-git clone --branch v1.4.1 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
+git clone --branch v1.4.2 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
 ```
 
 Hoặc cài dùng chung (global):
 
 ```bash
-git clone --branch v1.4.1 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
+git clone --branch v1.4.2 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
 ```
 
 ## Sử dụng nhanh
@@ -185,9 +185,9 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" memory-update "specs/Show
   --summary "Tóm tắt 2-3 câu nối tập sau." --vi-srt "video.vi.srt" \
   --orig "video.eng.srt" --dialogue-map "dialogue_map.json"
 
-# 7. (Tùy chọn) Xóa .eng.srt đã tách, gỡ track SDH và mux .vi.srt vào thư mục ./mux
-python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "." --out-dir "./mux" --dry-run
-python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "." --out-dir "./mux"
+# 7. (Bắt buộc mặc định) Xóa .eng.srt đã tách, gỡ track SDH và mux .vi.srt vào thư mục ./mux
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "." --out-dir "./mux" --glob "video.mkv" --dry-run
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "." --out-dir "./mux" --glob "video.mkv"
 ```
 
 > Xem đầy đủ toàn bộ tham số, cờ lệnh, schema JSON và mã thoát tại **[references/cli.md](./references/cli.md)**.

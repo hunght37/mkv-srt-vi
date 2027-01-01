@@ -144,9 +144,9 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" --or
 
    Xác nhận: số thứ tự `1..N`, `start < end` không chồng lấn, độ phủ `100%` block thoại gốc (không sót/lệch/trôi timeline, không vượt độ dài `.mkv`), `100%` độ phủ `dialogue_map`, `0` block `low`/`pending`, `0` nhân vật lạ hoặc sai `present`, `0` đại từ cấm / ngoài hệ đã khóa (`allow-list`), `0` trôi xưng hô xuyên cảnh (mọi thay đổi đều có `change_reason`), không sót `♪`/credit, thẻ `<i>` cân đối, mọi dòng `≤ 42` ký tự, không ngắt dòng thừa, không sót câu tiếng Anh ngoài tên riêng/thuật ngữ chủ đích.
 3. Cập nhật **`S<XX>/E<YY>.spec.md`** (thống kê `EN → VI`, kết quả `audit`, khách mời, mốc đổi quan hệ và tóm tắt ngắn nối tập sau); chỉ đồng bộ các thay đổi **dài hạn** lên `S<XX>/season.spec.md` hoặc `show.spec.md` (phim lẻ cập nhật `movie.spec.md`).
-4. Xóa thư mục tạm `temp_frames/` sau khi đã xác nhận file `.vi.srt` hoàn chỉnh.
-5. *(Tùy chọn, cần `mkvmerge`)* Dọn `.eng.srt` đã tách, gỡ track `SDH` và mux `.vi.srt` (`vie`, mặc định) thành file `.mkv` mới bằng [mux_vi_and_cleanup.py](./scripts/mux_vi_and_cleanup.py):
+4. Xóa thư mục tạm `temp_frames/` (và mọi file `.sdh.srt` tạm nếu đã dùng fallback SDH: `sdh_to_eng.py --cleanup-sdh --require-vi`) sau khi đã xác nhận file `.vi.srt` hoàn chỉnh.
+5. **Bắt buộc mặc định — mux phụ đề tiếng Việt vào `.mkv` ngay sau khi `audit` đạt** (dùng [mux_vi_and_cleanup.py](./scripts/mux_vi_and_cleanup.py), cần `mkvmerge`): xóa `.eng.srt` đã tách, gỡ track `SDH`, giữ sub Anh thường (tắt mặc định) và gắn `.vi.srt` (`vie`, mặc định) vào file `.mkv` mới trong `<thư_mục_chứa_mkv>/mux` (không ghi đè `.mkv` gốc; khi chỉ vừa dịch xong 1 tập thì truyền `--glob "<tên_file.mkv>"` để tránh mux lại tập khác). *(Chỉ bỏ qua khi người dùng yêu cầu rõ; nếu máy thiếu `mkvmerge`, giữ nguyên `.vi.srt` và báo rõ lệnh cài cho người dùng.)*
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "<thư_mục_chứa_mkv>" --out-dir "<thư_mục_xuất>"
+python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "<thư_mục_chứa_mkv>" --out-dir "<thư_mục_chứa_mkv>/mux" --glob "<tên_file.mkv>"
 ```
