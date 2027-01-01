@@ -1579,9 +1579,30 @@ def cmd_extract_srt(args: argparse.Namespace) -> int:
         candidates.append((score, s))
 
     if not candidates:
+        if getattr(args, "fallback_sdh", False):
+            ffmpeg_bin = shutil.which("ffmpeg")
+            if not ffmpeg_bin:
+                print("Lỗi: Chưa tìm thấy `ffmpeg` trong PATH.", file=sys.stderr)
+                return 1
+            scripts_dir = str(Path(__file__).resolve().parent)
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import sdh_to_eng  # noqa: E402
+
+            out_path = Path(args.out).expanduser().resolve() if args.out else mkv_path.with_name(mkv_path.stem + ".eng.srt")
+            print(
+                "  [WARN] Không có track eng thường — chuyển sang phương án dự phòng SDH -> .eng.srt sạch "
+                "bằng `sdh_to_eng.py` (tự xóa .sdh.srt tạm).",
+                file=sys.stderr,
+            )
+            return sdh_to_eng.process_mkv(ffmpeg_bin, mkv_path, out_path, delete_sdh_now=True, dry_run=False)
+
         print(
             "Lỗi: Không tìm thấy track phụ đề tiếng Anh thường (non-SDH, không forced, dạng text). "
-            "Tuyệt đối không tự lấy bản SDH!\nDanh sách track hiện có:",
+            "Tuyệt đối không tự lấy bản SDH!\n"
+            "Gợi ý: nếu file chỉ có SDH và bạn muốn tự làm sạch thành .eng.srt, "
+            "chạy lại với `--fallback-sdh` hoặc dùng `scripts/sdh_to_eng.py`.\n"
+            "Danh sách track hiện có:",
             file=sys.stderr,
         )
         for s in streams:
@@ -3245,10 +3266,11 @@ def build_parser() -> argparse.ArgumentParser:
     pw.add_argument("--out")
     pw.set_defaults(func=cmd_wrap)
 
-    px = sub.add_parser("extract-srt", help="Tách track phụ đề tiếng Anh thường (tuyệt đối không lấy SDH/forced).")
+    px = sub.add_parser("extract-srt", help="Tách track phụ đề tiếng Anh thường (chỉ dùng SDH khi bật --fallback-sdh).")
     px.add_argument("mkv")
     px.add_argument("--out", help="Đường dẫn file .srt đầu ra (mặc định: <tên_mkv>.eng.srt)")
     px.add_argument("--list", action="store_true", help="Chỉ liệt kê các track phụ đề trong file .mkv")
+    px.add_argument("--fallback-sdh", action="store_true", help="Nếu không có eng thường, tự gọi sdh_to_eng.py làm sạch SDH -> .eng.srt")
     px.set_defaults(func=cmd_extract_srt)
 
     default_workers = max(1, min(4, os.cpu_count() or 2))

@@ -1954,6 +1954,34 @@ class SdhToEngTests(unittest.TestCase):
             self.assertEqual(res_del.returncode, 0)
             self.assertFalse(sdh_tmp.exists())
 
+    @unittest.skipUnless(HAS_FFMPEG, "Cần ffmpeg để test extract-srt --fallback-sdh")
+    def test_extract_srt_fallback_sdh_flag_invokes_sdh_to_eng(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sdh = d / "src.srt"
+            sdh.write_text(
+                "1\r\n00:00:00,200 --> 00:00:00,800\r\n[DOOR SLAMS]\r\n\r\n"
+                "2\r\n00:00:01,000 --> 00:00:02,000\r\nCOLIN: (sighs) Stay back.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            mkv = d / "ep.mkv"
+            make_synthetic_mkv_with_subs(mkv, [(sdh, "eng", "English SDH", 1, 1)])
+            out_dir = d / "out"
+            out_eng = out_dir / "ep.eng.srt"
+
+            r_strict = run_cli(SRT_TOOL_PATH, "extract-srt", str(mkv), "--out", str(out_eng))
+            self.assertEqual(r_strict.returncode, 1)
+            self.assertIn("--fallback-sdh", r_strict.stderr)
+            self.assertFalse(out_eng.exists())
+
+            r_fb = run_cli(SRT_TOOL_PATH, "extract-srt", str(mkv), "--out", str(out_eng), "--fallback-sdh")
+            self.assertEqual(r_fb.returncode, 0, r_fb.stdout + r_fb.stderr)
+            self.assertTrue(out_eng.is_file())
+            self.assertFalse((out_dir / "ep.sdh.srt").exists())
+            blocks, _, _ = srt_tool.read_srt(out_eng)
+            self.assertEqual([b.text for b in blocks], ["Stay back."])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -81,18 +81,19 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "video.mkv" "video.
 
 Bộ công cụ tách, quét, dò khoảng lặng, lắp ghép, lọc, ngắt dòng và kiểm tra file `.srt`.
 
-### `extract-srt` — Tách track tiếng Anh thường (tuyệt đối từ chối SDH/forced)
+### `extract-srt` — Tách track tiếng Anh thường (tùy chọn dự phòng `--fallback-sdh`)
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<mkv>" [--list] [--out "<out.srt>"]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<mkv>" [--list] [--out "<out.srt>"] [--fallback-sdh]
 ```
 
 - `--list`: chỉ liệt kê toàn bộ track phụ đề trong `.mkv` (không tách file).
 - `--out`: đường dẫn file đầu ra (mặc định: `<tên_mkv>.eng.srt` cạnh file video).
-- **Quy tắc lọc cứng:** chỉ nhận codec dạng text (`subrip`, `srt`, `ass`, `ssa`, `webvtt`, `mov_text`, `text`), ngôn ngữ thuộc `eng`/`en`/`en-us`/`en-gb`, không đặt cờ `hearing_impaired=1` hay `forced=1`, và `title` không khớp `sdh|cc|hi|hearing_impaired|captioned|deaf|forced|commentary`.
+- `--fallback-sdh`: chỉ khi **không có** track tiếng Anh thường nào, tự gọi `scripts/sdh_to_eng.py` để tách track `eng` SDH, xóa toàn bộ `[...]`, `(...)`, nhãn người nói `NAME:`, nhạc `♪` và credit thành `.eng.srt` sạch rồi tự xóa file `.sdh.srt` tạm.
+- **Quy tắc lọc cứng mặc định:** chỉ nhận codec dạng text (`subrip`, `srt`, `ass`, `ssa`, `webvtt`, `mov_text`, `text`), ngôn ngữ thuộc `eng`/`en`/`en-us`/`en-gb`, không đặt cờ `hearing_impaired=1` hay `forced=1`, và `title` không khớp `sdh|cc|hi|hearing_impaired|captioned|deaf|forced|commentary`.
 - Thứ tự ưu tiên giữa các track hợp lệ: `subrip`/`srt` → `default=1` → `stream index` nhỏ nhất.
 - Tự đọc `start_time` của track phụ đề: nếu lệch `> 20ms` so với mốc 0, script in cảnh báo `[WARN]` để kiểm tra lại bằng `sync-check`.
-- Mã thoát: `1` (không tạo file) nếu không có track tiếng Anh thường nào — **không bao giờ fallback sang SDH**.
+- Mã thoát: `1` (không tạo file) nếu không có track tiếng Anh thường nào (khi không bật `--fallback-sdh`, **không bao giờ tự fallback sang SDH**).
 
 ### `inspect` — Quét trước khi dịch / ghép / tách
 
@@ -345,6 +346,40 @@ python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./sh
 
 # Chạy thật cho toàn bộ tập đã có .vi.srt
 python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./shows" --out-dir "./mux"
+```
+
+---
+
+## 4. `scripts/sdh_to_eng.py`
+
+Phương án dự phòng khi file `.mkv` **không có track tiếng Anh thường** mà chỉ có track `eng` **SDH**. Script luôn ưu tiên track `eng` thường nếu có; chỉ khi không có mới tách `SDH`, lọc sạch chú thích âm thanh `[...]`, `(...)`, nhãn người nói `NAME:` / `(Man):`, nhạc `♪`, credit, cân bằng thẻ `<i>`, chuẩn hóa dấu `- ` và đánh số `1..N`.
+
+### Cú pháp
+
+```text
+python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" <mkv|sdh_srt|dir> [--out "<eng.srt>"] [--recursive] [--delete-sdh-now] [--cleanup-sdh] [--require-vi] [--dry-run]
+```
+
+| Cờ | Ý nghĩa |
+| --- | --- |
+| `--out FILE` | Đường dẫn `.eng.srt` đầu ra (chỉ dùng cho 1 file) |
+| `--recursive` | Quét cả thư mục con |
+| `--delete-sdh-now` | Xóa ngay file `.sdh.srt` tạm sau khi tạo xong `.eng.srt` |
+| `--cleanup-sdh` | Chỉ dọn xóa các file `*.sdh.srt` đã tách trước đó |
+| `--require-vi` | Khi `--cleanup-sdh`, chỉ xóa `.sdh.srt` nếu đã có `.vi.srt` tương ứng |
+| `--dry-run` | Chỉ xem trước, không tách/ghi/xóa file |
+
+### Ví dụ
+
+```bash
+# Tự chọn eng thường; nếu thiếu mới làm sạch SDH -> .eng.srt và xóa .sdh.srt tạm ngay
+python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" "video.mkv" --delete-sdh-now
+
+# Làm sạch 1 file .sdh.srt rời sẵn có
+python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" "video.sdh.srt" --out "video.eng.srt"
+
+# Dọn sạch *.sdh.srt sau khi cả thư mục đã có .vi.srt
+python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" "./shows" --cleanup-sdh --require-vi
 ```
 
 ---
