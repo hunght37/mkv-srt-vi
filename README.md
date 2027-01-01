@@ -111,13 +111,13 @@ flowchart LR
 Cài vào thư mục skills của dự án (khuyến nghị, bám đúng bản phát hành mới nhất):
 
 ```bash
-git clone --branch v1.4.2 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
+git clone --branch v1.4.3 https://github.com/hunght37/mkv-srt-vi.git .agents/skills/mkv-srt-vi
 ```
 
 Hoặc cài dùng chung (global):
 
 ```bash
-git clone --branch v1.4.2 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
+git clone --branch v1.4.3 https://github.com/hunght37/mkv-srt-vi.git ~/.agents/skills/mkv-srt-vi
 ```
 
 ## Sử dụng nhanh

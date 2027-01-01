@@ -54,7 +54,7 @@ PRONOUN_BEFORE_SKIP = (
     r"(?<!chúng )(?<!tụi )(?<!bọn )(?<!mấy )(?<!các )(?<!những )(?<!hai )(?<!ba )"
     r"(?<!một )(?<!đàn )(?<!người )(?<!đứa )(?<!thằng )(?<!con )(?<!quý )(?<!mẹ )"
     r"(?<!bố )(?<!tình )(?<!đồng )(?<!nhà )(?<!phụ )(?<!quốc )(?<!chính )(?<!thủ )"
-    r"(?<!công )(?<!mỹ )(?<!nữ )(?<!nam )(?<!bà )(?<!ông )(?<!anh )(?<!chị )"
+    r"(?<!công )(?<!mỹ )(?<!nữ )(?<!nam )(?<!bà )(?<!ông )(?<!anh )(?<!chị )(?<!tiếng )"
 )
 PRONOUN_AFTER_SKIP = (
     r"(?!\s+(?:ấy|ta|đó|kia|này|nọ|trai|gái|bé|nhỏ|già|trẻ|họ|chồng|vợ|ruột|"
