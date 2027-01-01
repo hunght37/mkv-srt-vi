@@ -44,9 +44,9 @@ python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" <mkv_path> <srt_pat
 | `--dense-step N` | `5` | Bước nhảy trong cùng cảnh thoại dồn dập khi bật `--smart` |
 | `--keyframes-only` | *(tắt)* | Thêm `-skip_frame nokey` giúp seek nhanh hơn trên MKV nặng (có thể lệch `±1–2s`) |
 | `--sample-ratio 0-0.9` | `0.35` | Vị trí lấy mẫu trong thời lượng block (mặc định `35%`; `0` = đúng `start_time`) |
-| `--focus-pronouns` | *(tắt)* | Khi bật `--smart`, bắt buộc chụp thêm block 2 người, danh xưng, thoại ngoài hình `<i>` |
+| `--focus-pronouns` | *(tắt)* | Khi bật `--smart`, bắt buộc chụp thêm turn thứ 2 mỗi cảnh mới (mặt người nghe B), block 2 người, danh xưng, gọi tên (`vocative_cue`), thoại ngoài hình `<i>` |
 | `--scene-gap MS` | `2000` | Ngưỡng khoảng nghỉ (ms) để gom `scenes` trong `frames_map.json` |
-| `--verify-scenes` | *(tắt)* | Phóng cận exact-seek (tắt `--keyframes-only`, `480px`, `ratio=0.40`, lưới `3x3`) cho các cảnh rủi ro xưng hô |
+| `--verify-scenes` | *(tắt)* | Phóng cận exact-seek (tắt `--keyframes-only`, `480px`, `ratio=0.40`, lưới `3x3`) cho 2 câu mở cảnh + mọi block rủi ro trong cảnh rủi ro |
 | `--scene-ids LIST` | *(tất cả)* | Giới hạn danh sách cảnh cho `--verify-scenes` (VD: `S04,S11`) |
 | `--shots FILE` | *(tắt)* | File `shot_cuts.json` từ `srt_tool.py shot-cuts` để tách cảnh & chụp ngay sau cú cắt máy thật |
 
@@ -102,13 +102,21 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" inspect "<srt>" [--max-li
 
 Báo cáo: BOM/LF đơn, block nhạc thuần (`♪`), nhạc trộn thoại, credit phụ đề, dòng `> max-line`, câu ngắn `<= max-line` bị ngắt dòng, cặp nghi ngờ ghép câu (cùng người nói, khoảng nghỉ `<= max-gap` ms, tổng thời lượng `<= max-dur` ms), và cặp nghi ngờ lệch ranh giới câu.
 
-### `batch-dump` — Xuất batch gọn `≤ 100` block kèm cảnh, ngữ cảnh gối đầu & nhãn `A → B`
+### `init-dialogue-map` — Khởi tạo khung `dialogue_map.json` đủ 100% block thoại
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--memory "<memory.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"]
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" init-dialogue-map "<srt>" [--frames-map "<frames_map.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"] [--scene-gap 2000] [--out "<dialogue_map.json>"]
 ```
 
-Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--memory`, in thêm `# Discourse Memory (TTA):` để giữ mạch & giọng nhân vật giữa các tập. Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in bảng `# Active pronoun rules:` và gắn nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng.
+Dựng sẵn toàn bộ `scenes` và mọi block thoại (bỏ nhạc/credit) với `from: ""`, `to: ""`, `confidence: "pending"`, `evidence: ""`, `risks` (gồm `vocative_cue`) và gợi ý `name_hits` đối chiếu từ `name`/`aliases` trong `pronoun-matrix` (không tự khóa khi chưa xem ảnh).
+
+### `batch-dump` — Xuất batch gọn `≤ 100` block kèm neo nhân vật, cảnh, `[CTX]` & nhãn `A → B`
+
+```bash
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" batch-dump "<srt>" [--batch 100] [--out-dir "<dir>"] [--batch-num N] [--max-line 42] [--max-gap 600] [--max-dur 7000] [--include-non-dialogue] [--no-scene-boundary] [--context 5] [--dialogue-map "<map.json>"] [--memory "<memory.json>"] [--spec "<show.spec.md>"] [--season-spec "<season.spec.md>"] [--ep-spec "<ep.spec.md>"] [--strict-map]
+```
+
+Mặc định tự bỏ qua block nhạc thuần (`♪`) và credit, ưu tiên cắt batch tại ranh giới cảnh (`gap >= 1500ms` trong khoảng `75%–100%` kích thước batch; tắt bằng `--no-scene-boundary`), gắn cờ `risk:multi_speaker` / `risk:title_cue` / `risk:vocative_cue` / `risk:italic_offscreen` / `risk:pronoun_after_cut`. Khi truyền `--context 5`, in 5 block cuối của batch trước dạng `[CTX]` (chỉ đọc). Khi truyền `--memory`, in thêm `# Discourse Memory (TTA):` để giữ mạch & giọng nhân vật giữa các tập. Khi truyền `--dialogue-map` + `--spec`/`--season-spec`/`--ep-spec`, tự in `# Character visual anchors:` (`appearance`, `disguises`, `aliases`), bảng `# Active pronoun rules (LOCKED):` (kèm `change_reason` nếu có), `# Pronoun lock warnings:`, và nhãn `<S04 public | PETER→NIKKI | xưng=tôi gọi=cô>` ngay trên từng dòng. Cờ `--strict-map` chặn xuất batch (exit `1`) nếu còn block chưa gán `from→to`, `confidence: low/pending`, hoặc `pronoun-matrix` có thay đổi thiếu `change_reason`.
 
 ### `silences` — Dò khoảng lặng âm thanh thật khi tách/dời câu (đơn hoặc hàng loạt)
 
@@ -224,15 +232,43 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" [--m
 ```json
 {
   "characters": {
-    "COLIN": {"name": "Colin Glass", "gender": "M", "age": 46, "role": "CIA officer"}
+    "COLIN": {
+      "name": "Colin Glass",
+      "gender": "M",
+      "age": 46,
+      "role": "CIA officer",
+      "appearance": "áo khoác da tối, gốc Anh",
+      "aliases": ["Glass"],
+      "disguises": "tóc giả / đồng phục (nếu có)"
+    }
   },
   "rules": [
-    {"from": "COLIN", "to": "BILL", "mode": "default", "self": ["tôi"], "addr": ["anh", "Bill"], "forbid": [["anh", "em"]]}
+    {
+      "from": "COLIN",
+      "to": "BILL",
+      "mode": "default",
+      "self": ["tôi"],
+      "addr": ["anh", "Bill"],
+      "allow_extra": ["bạn hiền"],
+      "forbid": [["anh", "em"]]
+    },
+    {
+      "from": "MICHAEL",
+      "to": "OLIVIA",
+      "mode": "private",
+      "from_block": 520,
+      "to_block": 600,
+      "self": ["anh"],
+      "addr": ["em"],
+      "forbid": [["tôi", "cô"]],
+      "change_reason": "Chính thức tỏ tình và yêu nhau sau biến cố",
+      "trigger_block": 520
+    }
   ]
 }
 ```
 
-Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu tiên `from_block`/`to_block` và `mode` khớp chính xác trước `default`).
+Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu tiên `from_block`/`to_block` và `mode` khớp chính xác trước `default`). **Khóa cứng mặc định (`locked: true`):** mọi rule ở lớp con, `mode` khác hoặc `from_block..to_block` làm đổi `self`/`addr` so với baseline của cặp `from → to` **bắt buộc ghi `change_reason`** (hoặc `reason`/`event`).
 
 #### Schema `dialogue_map.json` (Lượt 6A)
 
@@ -240,11 +276,29 @@ Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu t
 {
   "scenes": [{"id": "S04", "start_block": 155, "end_block": 172, "mode": "public", "present": ["PETER", "NIKKI"]}],
   "lines": {
-    "619": {"scene": "S16", "from": "COLIN", "to": "TONI", "reply_from": "TONI", "reply_to": "JOANNE"},
-    "654": {"scene": "S17", "from": "COLIN", "to": "BILL"}
+    "619": {
+      "scene": "S16",
+      "from": "COLIN",
+      "to": "TONI",
+      "reply_from": "TONI",
+      "reply_to": "JOANNE",
+      "confidence": "high",
+      "evidence": "zoom_0615_0624.jpg",
+      "offscreen": false
+    },
+    "654": {
+      "scene": "S17",
+      "from": "COLIN",
+      "to": "BILL",
+      "confidence": "high",
+      "evidence": "grid_0650_0660.jpg",
+      "channel": "phone"
+    }
   }
 }
 ```
+
+*(Gắn `"offscreen": true` hoặc `"channel": "phone"|"radio"` khi nhân vật không đứng trong `present` của cảnh; `"guest": true` cho nhân vật quần chúng chưa đưa vào `characters`.)*
 
 - **Lỗi `[FAIL]` (mã thoát `1`):**
   - Số thứ tự không liên tục `1..N`.
@@ -254,8 +308,8 @@ Thứ tự kế thừa / ghi đè: `ep-spec` → `season-spec` → `spec` (ưu t
   - Block có `> 2` dòng hoặc có dòng dài hơn `max-line` ký tự hiển thị (đã trừ thẻ `<i>`/`</i>`).
   - Sub cuối vượt quá độ dài `--mkv` hơn `2s`.
   - Khi bật `--strict-sync` kèm `--orig`: block gốc bị sót không chồng thời gian, block Việt mồ côi, độ lệch trung vị `>= 150ms`, hoặc trôi dần quý đầu → quý cuối `>= 300ms`.
-  - Khi bật `--strict-pronouns` kèm `--pronouns`: phát hiện cặp đại từ bị cấm (`forbid`, tự bỏ qua đại từ ngôi 3 kiểu `anh ấy`, `em trai`).
-- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, cảnh báo đồng bộ so với `--orig`, lẫn nhiều hệ xưng hô trong cùng cảnh (`scene` + `from→to` + `mode`), lệch số dòng `reply_from`/`reply_to`, hoặc đại từ cấm khi chưa bật `--strict-pronouns`.
+  - Khi bật `--strict-pronouns` kèm `--pronouns`: phát hiện đại từ bị cấm (`forbid`), đại từ ngoài whitelist (`self`/`addr`/`allow_extra`, bỏ qua ngôi 3, trích dẫn `"..."` và `<chức danh> <Tên người khác>`), đổi xưng hô thiếu `change_reason`, trôi xưng hô xuyên cảnh toàn tập, `dialogue_map` thiếu block (`< 100%`), nhân vật chưa khai báo, lệch danh sách `present` (không phải `offscreen`/`channel`), hoặc block `confidence: low/pending`.
+- **Cảnh báo `[WARN]` (không làm fail):** LF đơn (không phải CRLF), UTF-8 BOM, câu ngắn `<= max-line` bị ngắt dòng, block 1 dòng còn dấu `- ` đầu câu, nghi ngờ lệch ranh giới câu giữa 2 block liền kề, block dài `> 9s`, stream A/V có `start_time` khác 0, cảnh báo đồng bộ so với `--orig`, lệch số dòng `reply_from`/`reply_to`, cặp nhân vật chưa khóa rule trong `pronoun-matrix`, và các mục khóa cứng bên trên khi chưa bật `--strict-pronouns`.
 
 ---
 
@@ -292,3 +346,28 @@ python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./sh
 # Chạy thật cho toàn bộ tập đã có .vi.srt
 python ".agents/skills/mkv-srt-vi/scripts/mux_vi_and_cleanup.py" --src-dir "./shows" --out-dir "./mux"
 ```
+
+---
+
+## 4. `scripts/sdh_to_eng.py`
+
+Dự phòng **tùy chọn** khi người dùng yêu cầu xử lý `.mkv` **không có** track tiếng Anh thường (`eng` non-SDH) mà chỉ có track `SDH` / `HI` dạng text. (`srt_tool.py extract-srt` vẫn giữ quy tắc cứng từ chối SDH.)
+
+1. Ưu tiên tách track tiếng Anh thường nếu có.
+2. Nếu không có, tách track `SDH` ra `<tên_mkv>.sdh.srt`, lọc bỏ chú thích `[...]`, `(...)` mang nghĩa SDH, nhãn người nói `NAME:`, nhạc `♪` và credit để tạo `<tên_mkv>.eng.srt` sạch (UTF-8 CRLF, đánh số `1..N`).
+3. Sau khi dịch xong `.vi.srt`, chạy `--cleanup-sdh --require-vi` để xóa sạch các file `.sdh.srt` tạm.
+
+### Cú pháp
+
+```text
+python ".agents/skills/mkv-srt-vi/scripts/sdh_to_eng.py" <mkv_or_sdh_or_dir> [--out "<eng.srt>"] [--recursive] [--delete-sdh-now] [--cleanup-sdh] [--require-vi] [--dry-run]
+```
+
+| Cờ | Ý nghĩa |
+| --- | --- |
+| `--out FILE` | File `.eng.srt` đầu ra (chỉ dùng cho 1 file đơn) |
+| `--recursive` | Quét cả thư mục con |
+| `--delete-sdh-now` | Xóa ngay `.sdh.srt` sau khi tạo xong `.eng.srt` |
+| `--cleanup-sdh` | Chỉ xóa các file `*.sdh.srt` tạm |
+| `--require-vi` | Khi `--cleanup-sdh`, chỉ xóa `.sdh.srt` nếu đã có `.vi.srt` tương ứng |
+| `--dry-run` | Chỉ xem trước, không tách/ghi/xóa |

@@ -49,7 +49,7 @@ Nếu chưa có file đặc tả hoặc tập có khách mời/bối cảnh mớ
 python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<đường_dẫn_mkv>"
 ```
 
-  - **Quy tắc cứng:** **CHỈ lấy track tiếng Anh thường (`eng`, text, không `forced`), TUYỆT ĐỐI KHÔNG lấy `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu không có track hợp lệ, script dừng với lỗi — không tự fallback sang SDH; báo lại người dùng. File tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
+  - **Quy tắc cứng:** **CHỈ lấy track tiếng Anh thường (`eng`, text, không `forced`), TUYỆT ĐỐI KHÔNG lấy `SDH` / `HI` / `hearing_impaired` / `CC`.** Nếu không có track hợp lệ, script dừng với lỗi — không tự fallback sang SDH; báo lại người dùng. *(Chỉ khi người dùng **chủ động yêu cầu** dùng SDH làm nguồn dự phòng thì mới chạy [sdh_to_eng.py](./scripts/sdh_to_eng.py) để tách tạm `.sdh.srt` → lọc thành `.eng.srt` sạch, và xóa `.sdh.srt` bằng `--cleanup-sdh --require-vi` ngay sau khi dịch xong.)* File tách ra mặc định lưu cạnh video dạng `<tên_mkv>.eng.srt`.
   - **Chống lệch ngay từ đầu vào:** nếu `extract-srt` cảnh báo `start_time` khác 0, hoặc khi người dùng đưa file `.srt` rời (có thể khác bản release/FPS), chạy `srt_tool.py sync-check "<mkv>" "<srt>"` trước khi dịch; nếu lệch hằng số hoặc sai FPS thì chỉnh trước bằng `srt_tool.py shift`.
 
 - Trích xuất ảnh ngữ cảnh dạng lưới bằng [extract_frames.py](./scripts/extract_frames.py) (tự kiểm tra `ffmpeg`, chạy song song, tự bỏ qua nhạc/credit, lấy frame giữa block `--sample-ratio 0.35`, gom `scenes` vào `frames_map.json`):
@@ -58,7 +58,7 @@ python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" extract-srt "<đường_d
 python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" --smart --focus-pronouns --keyframes-only --grid 4x4 --out-dir "./temp_frames"
 ```
 
-- `--smart --focus-pronouns` tự chụp bắt buộc sau khoảng lặng dài (`>= 1.5s`) **và** ở block 2 người / danh xưng / thoại ngoài hình `<i>`. Dùng `--keyframes-only` chỉ cho lượt **quét tổng quan**; **tuyệt đối không dùng `--keyframes-only` để chốt mặt người nói ở cảnh cắt nhanh** — chạy tiếp `--verify-scenes` (tự tắt `--keyframes-only`, exact-seek `40%` block, `480px`, giữ nguyên lưới cũ):
+- `--smart --focus-pronouns` tự chụp bắt buộc sau khoảng lặng dài (`>= 1.5s`), ở **turn thứ 2 mỗi cảnh mới** (reverse-shot lộ mặt người nghe B), **và** ở block 2 người / danh xưng / gọi tên (`vocative_cue`) / thoại ngoài hình `<i>`. Dùng `--keyframes-only` chỉ cho lượt **quét tổng quan**; **tuyệt đối không dùng `--keyframes-only` để chốt mặt người nói ở cảnh cắt nhanh** — chạy tiếp `--verify-scenes` (tự tắt `--keyframes-only`, exact-seek `40%` block, `480px`, chụp kèm 2 câu mở cảnh + mọi block rủi ro, giữ nguyên lưới cũ):
 
 ```bash
 python ".agents/skills/mkv-srt-vi/scripts/extract_frames.py" "<đường_dẫn_mkv>" "<đường_dẫn_srt>" --verify-scenes --out-dir "./temp_frames"
@@ -89,7 +89,8 @@ Mẫu bảng xưng hô đã khóa (dùng chung cho cả 3 lớp):
 | --- | --- | --- | --- | --- |
 | *(VD: Nam ~40 tuổi, mặc vest)* | *Đồng nghiệp / đối tác* | *tôi* | *cô* | *Giữ khoảng cách chuyên nghiệp* |
 
-Ưu tiên quy định xưng hô người dùng đã chốt; **ghi theo cặp có hướng `Speaker → Listener` + `mode` cảnh** (`default`, `public`, `private`, `flashback`, `hostile`) thay vì chỉ ghi chung chung theo từng nhân vật. Nên đặt thêm khối ```` ```pronoun-matrix ```` (JSON, xem schema tại [references/cli.md](./references/cli.md)) trong cả 3 lớp để `batch-dump` và `audit --pronouns` tự kiểm tra. Giữ nhất quán xuyên suốt file và không tự ý đổi đại từ khi không có lý do ngữ cảnh.
+Ưu tiên quy định xưng hô người dùng đã chốt; **ghi theo cặp có hướng `Speaker → Listener` + `mode` cảnh** (`default`, `public`, `private`, `flashback`, `hostile`) thay vì chỉ ghi chung chung theo từng nhân vật. Bắt buộc đặt thêm khối ```` ```pronoun-matrix ```` (JSON, xem schema tại [references/cli.md](./references/cli.md)) trong cả 3 lớp để `init-dialogue-map`, `batch-dump --strict-map` và `audit --pronouns --strict-pronouns` tự khóa chặt.
+- **Nguyên tắc khóa cứng (Hard Lock):** mọi rule mặc định bị **khóa suốt mùa/toàn phim**. Mỗi nhân vật cần ghi rõ `appearance` (trang phục/tóc/kính), `aliases` và `disguises` (cải trang/tóc giả nếu có) để tránh nhận nhầm. **TUYỆT ĐỐI KHÔNG tự ý đổi đại từ giữa các cảnh/tập** trừ khi xảy ra biến cố/bước ngoặt cốt truyện rõ ràng — và bắt buộc ghi **`change_reason`** (+ `trigger_block`/`evidence`) trong ```` ```pronoun-matrix ```` lẫn mục biến chuyển của `E<YY>.spec.md`/`season.spec.md`.
 
 ### Bước 6: Dịch theo quy tắc bắt buộc
 
@@ -108,9 +109,9 @@ Mẫu bảng xưng hô đã khóa (dùng chung cho cả 3 lớp):
    - *Ví dụ tái cân bằng:* `40 (02:10,000-->02:11,500)` `"Có thể lấy giúp tôi cái..."` + `41 (02:11,700-->02:15,500)` `"túi hồ sơ kia không? Trễ họp mất rồi."` → `40 (02:10,000-->02:13,100)` `"Có thể lấy giúp tôi cái\ntúi hồ sơ kia không?"` + `41 (02:13,250-->02:15,500)` `"Trễ họp mất rồi."`
 3. **Văn phong phụ đề:** ngắn gọn, đủ ý, tự nhiên như lời nói thực tế; tránh word-by-word. Câu vừa `1` dòng (**`≤ 42` ký tự hiển thị**) thì **để gọn 1 dòng**; dài hơn `42` ký tự mới xuống dòng cân đối (tối đa `2` dòng, ngắt đúng cụm nghĩa).
 4. **Tên riêng & thuật ngữ:** giữ nguyên tên riêng, địa danh, mật danh, thuật ngữ đặc thù chưa có bản dịch Việt phổ biến.
-5. **Quy trình 2 lượt cho file dài (`> 100` block) để chống nhầm vai vế:**
-   - **Lượt 6A — Khóa `dialogue_map.json` (chưa dịch chữ nào):** Dựa vào `frames_map.json` (`scenes` + lưới `grid_*.jpg` + ảnh phóng cận `zoom_*.jpg`), gán `mode` cảnh (`public`/`private`/`flashback`/`hostile`) và cặp `from → to` (kèm `reply_from → reply_to` nếu block 2 người).
-   - **Lượt 6B — Dịch batch `≤ 100` block theo ranh giới cảnh:** Chạy `batch-dump --context 5 --dialogue-map "<dialogue_map.json>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>" [--memory "<memory.json>"]` để mỗi batch mang sẵn bảng cặp `A → B` đang hoạt động, 5 dòng `[CTX]` gối đầu từ batch trước và nhãn `<Sxx mode | A→B | xưng=... gọi=...>` ngay trên câu thoại gốc.
+5. **Quy trình 2 lượt cho file dài (`> 100` block) để chống nhầm vai vế & khóa cứng xưng hô:**
+   - **Lượt 6A — Khởi tạo & khóa `dialogue_map.json` (chưa dịch chữ nào):** Chạy `srt_tool.py init-dialogue-map "<eng_srt>" --frames-map "./temp_frames/frames_map.json" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>" --out "./dialogue_map.json"` để dựng khung đủ `100%` block thoại kèm `risks` & gợi ý `name_hits`. Dựa vào lưới `grid_*.jpg` + ảnh phóng cận `zoom_*.jpg` (chạy lại `--verify-scenes` cho mọi cảnh mơ hồ), điền `present` từng cảnh, `mode`, cặp `from → to` (`reply_from → reply_to` cho block 2 người), `offscreen: true` / `channel` nếu gọi điện/ngoài hình, `evidence` và `confidence: "high"|"medium"|"low"`. **Không được dịch khi còn block `pending`/`low`.**
+   - **Lượt 6B — Dịch batch `≤ 100` block theo ranh giới cảnh:** Chạy `batch-dump --strict-map --context 5 --dialogue-map "<dialogue_map.json>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>" [--memory "<memory.json>"]` để chặn dịch sớm nếu còn block chưa xác nhận mặt người nói, đồng thời tiêm bảng `# Character visual anchors:`, `# Active pronoun rules (LOCKED):`, 5 dòng `[CTX]` gối đầu và nhãn `<Sxx mode | A→B | xưng=... gọi=...>` ngay trên câu thoại gốc.
    - **Lượt 6C — Phản biện SubMQM (Reflect & Refine):** Sau khi `build`, chạy `srt_tool.py qc "<out_vi_srt>" --orig "<eng_srt>" --spec "<show>" --season-spec "<season>" --ep-spec "<ep>"` để bắt lệch glossary, tên lỗi gốc (`typo_map`), văn dịch cứng (*calque*), `HIGH_CPS > 22`, câu `< 833ms`, sót tiếng Anh — **chỉ đọc lại & trau chuốt đúng các block bị gắn cờ**.
 
 ### Bước 7: Lưu file, kiểm tra đối chiếu và dọn dẹp
@@ -124,7 +125,8 @@ Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [referenc
 | `shift` | Dịch mốc thời gian (`--offset-ms`) hoặc đổi hệ số FPS (`--from-fps` / `--to-fps`) |
 | `shot-cuts` | Phát hiện cú cắt camera thật (tùy chọn) để phân cảnh & snap chuẩn Netflix |
 | `inspect` | Quét nhạc/credit, cặp câu cắt vụn, lệch ranh giới câu và dòng `> 42` ký tự |
-| `batch-dump` | Xuất batch `≤ 100` theo ranh giới cảnh, `[CTX]`, `--memory` TTA, cờ `risk:*` & nhãn `A→B` |
+| `init-dialogue-map` | Dựng khung `dialogue_map.json` đủ `100%` block thoại kèm cảnh, `risks` & gợi ý `name_hits` |
+| `batch-dump` | Xuất batch `≤ 100` theo cảnh, neo nhận diện nhân vật, `[CTX]`, `--memory`, nhãn `A→B`, `--strict-map` |
 | `silences` | Dò khoảng lặng âm thanh thật trong `.mkv` (đơn hoặc `--ranges` hàng loạt) |
 | `build` | Ghép JSON bản dịch (`merge`/`split`/`rebalance`, `--mkv`, `--spec`, tùy chọn `--shots --snap-shots --snap-2frame`) |
 | `qc` | Quét SubMQM tự động (glossary, typo gốc, calque, CPS, câu quá ngắn, sót EN) phục vụ Reflect |
@@ -137,10 +139,10 @@ Dùng [srt_tool.py](./scripts/srt_tool.py) (cú pháp đầy đủ ở [referenc
 2. Chạy kiểm tra bắt buộc (đối chiếu đồng bộ toàn tập, độ dài video & xưng hô theo ma trận):
 
 ```bash
-python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" --orig "<eng_srt>" --mkv "<mkv>" --pronouns "<dialogue_map.json>" --spec "<show.spec.md>" --season-spec "<season.spec.md>" --ep-spec "<E<YY>.spec.md>"
+python ".agents/skills/mkv-srt-vi/scripts/srt_tool.py" audit "<out_vi_srt>" --orig "<eng_srt>" --mkv "<mkv>" --pronouns "<dialogue_map.json>" --spec "<show.spec.md>" --season-spec "<season.spec.md>" --ep-spec "<E<YY>.spec.md>" --strict-pronouns
 ```
 
-   Xác nhận: số thứ tự `1..N`, `start < end` không chồng lấn, độ phủ `100%` block thoại gốc (không sót/lệch/trôi timeline, không vượt độ dài `.mkv`), `0` cặp đại từ bị cấm & không nhảy hệ xưng hô trong cùng cảnh, không sót `♪`/credit, thẻ `<i>` cân đối, mọi dòng `≤ 42` ký tự, không ngắt dòng thừa, không sót câu tiếng Anh ngoài tên riêng/thuật ngữ chủ đích.
+   Xác nhận: số thứ tự `1..N`, `start < end` không chồng lấn, độ phủ `100%` block thoại gốc (không sót/lệch/trôi timeline, không vượt độ dài `.mkv`), `100%` độ phủ `dialogue_map`, `0` block `low`/`pending`, `0` nhân vật lạ hoặc sai `present`, `0` đại từ cấm / ngoài hệ đã khóa (`allow-list`), `0` trôi xưng hô xuyên cảnh (mọi thay đổi đều có `change_reason`), không sót `♪`/credit, thẻ `<i>` cân đối, mọi dòng `≤ 42` ký tự, không ngắt dòng thừa, không sót câu tiếng Anh ngoài tên riêng/thuật ngữ chủ đích.
 3. Cập nhật **`S<XX>/E<YY>.spec.md`** (thống kê `EN → VI`, kết quả `audit`, khách mời, mốc đổi quan hệ và tóm tắt ngắn nối tập sau); chỉ đồng bộ các thay đổi **dài hạn** lên `S<XX>/season.spec.md` hoặc `show.spec.md` (phim lẻ cập nhật `movie.spec.md`).
 4. Xóa thư mục tạm `temp_frames/` sau khi đã xác nhận file `.vi.srt` hoàn chỉnh.
 5. *(Tùy chọn, cần `mkvmerge`)* Dọn `.eng.srt` đã tách, gỡ track `SDH` và mux `.vi.srt` (`vie`, mặc định) thành file `.mkv` mới bằng [mux_vi_and_cleanup.py](./scripts/mux_vi_and_cleanup.py):

@@ -21,6 +21,7 @@ SCRIPTS_DIR = REPO_ROOT / "scripts"
 SRT_TOOL_PATH = SCRIPTS_DIR / "srt_tool.py"
 EXTRACT_FRAMES_PATH = SCRIPTS_DIR / "extract_frames.py"
 MUX_CLEANUP_PATH = SCRIPTS_DIR / "mux_vi_and_cleanup.py"
+SDH_TO_ENG_PATH = SCRIPTS_DIR / "sdh_to_eng.py"
 
 HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 HAS_MKVMERGE = bool(shutil.which("mkvmerge"))
@@ -38,6 +39,7 @@ def load_module(name: str, path: Path):
 srt_tool = load_module("srt_tool_under_test", SRT_TOOL_PATH)
 extract_frames = load_module("extract_frames_under_test", EXTRACT_FRAMES_PATH)
 mux_cleanup = load_module("mux_vi_and_cleanup_under_test", MUX_CLEANUP_PATH)
+sdh_to_eng = load_module("sdh_to_eng_under_test", SDH_TO_ENG_PATH)
 
 
 def run_cli(script_path: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -1233,7 +1235,7 @@ class PronounAccuracyTests(unittest.TestCase):
                         {"from": "COLIN", "to": "TONI", "mode": "default", "self": ["anh"], "addr": ["em"], "forbid": [["tôi", "cô"]]},
                         {"from": "TONI", "to": "JOANNE", "mode": "default", "self": ["tôi"], "addr": ["bà"], "forbid": ["anh"]},
                         {"from": "AMY", "to": "MICHAEL", "mode": "public", "self": ["tôi"], "addr": ["anh"], "forbid": [["em", "anh"]]},
-                        {"from": "AMY", "to": "MICHAEL", "mode": "private", "self": ["em"], "addr": ["anh"], "forbid": [["tôi", "anh"]]},
+                        {"from": "AMY", "to": "MICHAEL", "mode": "private", "self": ["em"], "addr": ["anh"], "forbid": [["tôi", "anh"]], "change_reason": "Người yêu khi ở riêng"},
                     ]
                 }, ensure_ascii=False) + "\n```\n",
                 encoding="utf-8",
@@ -1252,7 +1254,7 @@ class PronounAccuracyTests(unittest.TestCase):
             vi_bad.write_text(
                 "1\r\n00:00:01,000 --> 00:00:02,500\r\nAnh không đi nếu thiếu em.\r\n\r\n"
                 "2\r\n00:00:03,000 --> 00:00:05,000\r\n- Em làm cái quái gì vậy?\r\n- Hắn tới đây giết anh.\r\n\r\n"
-                "3\r\n00:00:06,000 --> 00:00:08,000\r\nAnh ấy biết em mà.\r\n\r\n"
+                "3\r\n00:00:06,000 --> 00:00:08,000\r\nAnh ấy biết anh mà.\r\n\r\n"
                 "4\r\n00:00:09,000 --> 00:00:11,000\r\nTôi chờ anh đấy.\r\n\r\n"
                 "5\r\n00:00:12,000 --> 00:00:14,000\r\nEm nói anh nghe đi.\r\n",
                 encoding="utf-8",
@@ -1356,7 +1358,7 @@ class PronounAccuracyTests(unittest.TestCase):
             b2 = (bdir / "batch_02.txt").read_text(encoding="utf-8")
             # Scene boundary cut at block 7 instead of block 8!
             self.assertIn("blocks 1-7", b1)
-            self.assertIn("# Active pronoun rules:", b1)
+            self.assertIn("# Active pronoun rules (LOCKED", b1)
             self.assertIn("xưng=tôi gọi=sếp", b1)
             self.assertIn("risk:title_cue", b1)
             # Batch 2 has 2 [CTX] lines from batch 1 (blocks 6 & 7) and flags italic_offscreen on block 8!
@@ -1647,6 +1649,310 @@ class GroupAAlgorithmsTests(unittest.TestCase):
             self.assertEqual(r_bd.returncode, 0, r_bd.stderr)
             self.assertIn("# Discourse Memory (TTA):", r_bd.stdout)
             self.assertIn("phục kích", r_bd.stdout)
+
+
+class StrictPronounLockTests(unittest.TestCase):
+    def test_unjustified_change_blocked_and_reasoned_change_allowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            show = d / "show.spec.md"
+            ep_bad = d / "E01.bad.spec.md"
+            ep_ok = d / "E01.ok.spec.md"
+            show.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "MICHAEL": {"name": "Michael Price", "gender": "M", "age": 48, "appearance": "vest xám", "aliases": ["Price"]},
+                        "OLIVIA": {"name": "Olivia Siffre", "gender": "F", "age": 27, "disguises": "áo phục vụ"},
+                    },
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "default", "self": ["tôi"], "addr": ["cô"], "forbid": [["anh", "em"]]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            ep_bad.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "rules": [
+                        {"from": "MICHAEL", "to": "OLIVIA", "mode": "private", "from_block": 10, "to_block": 20, "self": ["anh"], "addr": ["em"], "forbid": [["tôi", "cô"]]},
+                    ]
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            ep_ok.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "rules": [
+                        {
+                            "from": "MICHAEL", "to": "OLIVIA", "mode": "private",
+                            "from_block": 10, "to_block": 20,
+                            "self": ["anh"], "addr": ["em"], "forbid": [["tôi", "cô"]],
+                            "change_reason": "Đã tỏ tình và yêu nhau ở tập này",
+                            "trigger_block": 10,
+                        },
+                    ]
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            m_bad = srt_tool.load_pronoun_matrix(show, None, ep_bad)
+            self.assertEqual(len(m_bad["unjustified_changes"]), 1)
+            self.assertIn("change_reason", m_bad["unjustified_changes"][0])
+
+            m_ok = srt_tool.load_pronoun_matrix(show, None, ep_ok)
+            self.assertEqual(m_ok["unjustified_changes"], [])
+            self.assertEqual(m_ok["characters"]["MICHAEL"]["appearance"], "vest xám")
+            self.assertEqual(m_ok["characters"]["OLIVIA"]["disguises"], "áo phục vụ")
+
+    def test_strict_audit_catches_unexpected_cross_scene_unknown_cast_unmapped_low_conf(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "COLIN": {"name": "Colin Glass", "gender": "M", "age": 46},
+                        "BILL": {"name": "Bill Goodman", "gender": "M", "age": 42},
+                        "JOANNE": {"name": "Joanne Kerkering", "gender": "F", "age": 62},
+                        "TONI": {"name": "Toni Napier", "gender": "F", "age": 35},
+                    },
+                    "rules": [
+                        {"from": "COLIN", "to": "BILL", "mode": "default", "self": ["tôi"], "addr": ["anh", "Bill"], "forbid": [["anh", "em"]]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            orig = d / "ep.eng.srt"
+            orig.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,500\r\nLook at Kerkering, Bill.\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:04,500\r\nDon't rush him.\r\n\r\n"
+                "3\r\n00:00:10,000 --> 00:00:12,000\r\nI trust you.\r\n\r\n"
+                "4\r\n00:00:13,000 --> 00:00:15,000\r\nI hear you.\r\n\r\n"
+                "5\r\n00:00:16,000 --> 00:00:18,000\r\nWait.\r\n\r\n"
+                "6\r\n00:00:19,000 --> 00:00:21,000\r\nOkay.\r\n\r\n"
+                "7\r\n00:00:22,000 --> 00:00:24,000\r\nCopy.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            vi = d / "ep.vi.srt"
+            vi.write_text(
+                # Block 1: hợp lệ — "bà Kerkering" (tên người khác), "chú ý" (từ ghép), trích dẫn "cậu" đều phải bỏ qua!
+                "1\r\n00:00:01,000 --> 00:00:02,500\r\nTôi để ý bà Kerkering, chú ý nhé Bill. Hắn nói \"tao đi\".\r\n\r\n"
+                # Block 2: đại từ ngoài whitelist ("ông") -> phải bắt!
+                "2\r\n00:00:03,000 --> 00:00:04,500\r\nTôi không tin ông nữa.\r\n\r\n"
+                # Block 3: cảnh S02 dùng tôi/anh (khác với tôi/Bill ở Block 1 cảnh S01 -> trôi xuyên cảnh!)
+                "3\r\n00:00:10,000 --> 00:00:12,000\r\nTôi tin anh.\r\n\r\n"
+                # Block 4: nhân vật sai chính tả COLLIN -> unknown_char!
+                "4\r\n00:00:13,000 --> 00:00:15,000\r\nTôi nghe thấy.\r\n\r\n"
+                # Block 5: TONI không nằm trong present=[COLIN, BILL] (không gắn offscreen/channel) -> cast_mismatch!
+                "5\r\n00:00:16,000 --> 00:00:18,000\r\nChờ đã.\r\n\r\n"
+                # Block 6: TONI gọi điện (channel="phone") -> hợp lệ!
+                "6\r\n00:00:19,000 --> 00:00:21,000\r\nĐược rồi.\r\n\r\n"
+                # Block 7: bỏ trống không map trong dialogue_map -> unmapped!
+                "7\r\n00:00:22,000 --> 00:00:24,000\r\nRõ rồi.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap = d / "dialogue_map.json"
+            dmap.write_text(json.dumps({
+                "scenes": [
+                    {"id": "S01", "mode": "default", "present": ["COLIN", "BILL"]},
+                    {"id": "S02", "mode": "default", "present": ["COLIN", "BILL"]},
+                ],
+                "lines": {
+                    "1": {"scene": "S01", "from": "COLIN", "to": "BILL", "confidence": "high", "evidence": "zoom_01.jpg"},
+                    "2": {"scene": "S01", "from": "COLIN", "to": "BILL", "confidence": "high"},
+                    "3": {"scene": "S02", "from": "COLIN", "to": "BILL", "confidence": "low"},
+                    "4": {"scene": "S02", "from": "COLLIN", "to": "BILL", "confidence": "high"},
+                    "5": {"scene": "S02", "from": "TONI", "to": "BILL", "confidence": "high"},
+                    "6": {"scene": "S02", "from": "TONI", "to": "BILL", "confidence": "high", "channel": "phone"},
+                },
+            }), encoding="utf-8")
+
+            res = run_cli(
+                SRT_TOOL_PATH, "audit", str(vi),
+                "--orig", str(orig),
+                "--pronouns", str(dmap),
+                "--spec", str(spec),
+                "--strict-pronouns",
+            )
+            self.assertEqual(res.returncode, 1, res.stdout)
+            out = res.stdout
+            self.assertNotIn("Block 1 (", out)
+            self.assertNotIn("Block 6 (", out)
+            self.assertIn("đại từ ngoài hệ đã khóa (ông", out)
+            self.assertIn("Trôi xưng hô xuyên cảnh toàn tập", out)
+            self.assertIn("chưa khai báo trong pronoun-matrix", out)
+            self.assertIn("không nằm trong present=", out)
+            self.assertIn("Độ phủ dialogue_map chưa đủ 100%: 6/7", out)
+            self.assertIn("confidence low/pending", out)
+
+    def test_init_dialogue_map_vocative_and_batch_dump_strict_map(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            spec = d / "show.spec.md"
+            spec.write_text(
+                "```pronoun-matrix\n" + json.dumps({
+                    "characters": {
+                        "COLIN": {"name": "Colin Glass", "gender": "M", "age": 46, "appearance": "áo da đen", "aliases": ["Glass"]},
+                        "BILL": {"name": "Bill Goodman", "gender": "M", "age": 42, "appearance": "vest xanh"},
+                    },
+                    "rules": [
+                        {"from": "COLIN", "to": "BILL", "mode": "default", "self": ["tôi"], "addr": ["anh", "Bill"]},
+                    ],
+                }, ensure_ascii=False) + "\n```\n",
+                encoding="utf-8",
+            )
+            eng = d / "ep.eng.srt"
+            eng.write_text(
+                "1\r\n00:00:01,000 --> 00:00:02,000\r\n<i>♪ Intro ♪</i>\r\n\r\n"
+                "2\r\n00:00:03,000 --> 00:00:04,500\r\nWell, wait.\r\n\r\n"
+                "3\r\n00:00:04,700 --> 00:00:06,000\r\nListen to me, Bill.\r\n\r\n"
+                "4\r\n00:00:10,000 --> 00:00:12,000\r\n- Glass!\r\n- Right here.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            dmap_p = d / "dialogue_map.json"
+            r_init = run_cli(
+                SRT_TOOL_PATH, "init-dialogue-map", str(eng),
+                "--spec", str(spec), "--out", str(dmap_p),
+            )
+            self.assertEqual(r_init.returncode, 0, r_init.stderr)
+            dm = json.loads(dmap_p.read_text(encoding="utf-8"))
+            self.assertEqual(list(dm["lines"].keys()), ["2", "3", "4"])
+            self.assertEqual(dm["lines"]["2"]["confidence"], "pending")
+            self.assertNotIn("vocative_cue", dm["lines"]["2"].get("risks", []))
+            self.assertIn("vocative_cue", dm["lines"]["3"].get("risks", []))
+            self.assertEqual(dm["lines"]["3"]["name_hits"], ["BILL"])
+            self.assertEqual(dm["lines"]["4"]["name_hits"], ["COLIN"])
+            self.assertTrue(dm["lines"]["4"]["multi_speaker"])
+
+            # batch-dump --strict-map phải từ chối khi còn pending
+            r_fail = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "10", "--batch-num", "1",
+                "--dialogue-map", str(dmap_p), "--spec", str(spec), "--strict-map",
+            )
+            self.assertEqual(r_fail.returncode, 1)
+            self.assertIn("--strict-map", r_fail.stderr)
+
+            # Khóa xong 3 dòng với confidence="high" -> pass + in visual anchors & LOCKED header
+            dm["lines"]["2"].update({"from": "COLIN", "to": "BILL", "confidence": "high"})
+            dm["lines"]["3"].update({"from": "COLIN", "to": "BILL", "confidence": "high"})
+            dm["lines"]["4"].update({"from": "BILL", "to": "COLIN", "reply_from": "COLIN", "reply_to": "BILL", "confidence": "high"})
+            dmap_p.write_text(json.dumps(dm, ensure_ascii=False), encoding="utf-8")
+
+            r_ok = run_cli(
+                SRT_TOOL_PATH, "batch-dump", str(eng),
+                "--batch", "10", "--batch-num", "1",
+                "--dialogue-map", str(dmap_p), "--spec", str(spec), "--strict-map",
+            )
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertIn("# Character visual anchors:", r_ok.stdout)
+            self.assertIn("áo da đen", r_ok.stdout)
+            self.assertIn("LOCKED", r_ok.stdout)
+
+    def test_extract_frames_vocative_and_scene_turn2_capture(self):
+        blocks = [
+            extract_frames.SubtitleBlock(1, "00:00:01.000", "Hello.", 1000, 1500),
+            extract_frames.SubtitleBlock(2, "00:00:01.600", "Well, okay.", 1600, 2100),  # turn #2 -> reverse-shot forced!
+            extract_frames.SubtitleBlock(3, "00:00:02.200", "Sure thing.", 2200, 2700),
+            extract_frames.SubtitleBlock(4, "00:00:02.800", "Just checking.", 2800, 3300),
+            extract_frames.SubtitleBlock(5, "00:00:03.400", "Wait a second, Colin.", 3400, 4000),  # vocative_cue -> forced!
+        ]
+        chosen = extract_frames.select_smart_blocks(
+            blocks, gap_threshold_ms=1500, dense_step=10, focus_pronouns=True
+        )
+        self.assertEqual([b.index for b in chosen], [1, 2, 5])
+        self.assertNotIn("vocative_cue", extract_frames.detect_block_pronoun_risks("Well, okay."))
+        self.assertIn("vocative_cue", extract_frames.detect_block_pronoun_risks("Wait a second, Colin."))
+
+
+class SdhToEngTests(unittest.TestCase):
+    def test_choose_stream_prefers_clean_and_falls_back_to_sdh(self):
+        clean_and_sdh = [
+            make_stream(2, title="SDH", hearing_impaired=1),
+            make_stream(3, title="English"),
+        ]
+        chosen, kind = sdh_to_eng.choose_stream(clean_and_sdh)
+        self.assertEqual((chosen["index"], kind), (3, "clean"))
+
+        sdh_only = [
+            make_stream(2, title="Forced", forced=1),
+            make_stream(3, title="SDH"),
+        ]
+        chosen2, kind2 = sdh_to_eng.choose_stream(sdh_only)
+        self.assertEqual((chosen2["index"], kind2), (3, "sdh"))
+
+        none_valid = [make_stream(2, codec="hdmv_pgs_subtitle", title="SDH")]
+        self.assertEqual(sdh_to_eng.choose_stream(none_valid), (None, "none"))
+
+    def test_clean_sdh_blocks_strips_cues_labels_music_and_preserves_dialogue(self):
+        blocks = [
+            srt_tool.SrtBlock(1, 0, 1000, "[SIREN WAILING]"),
+            srt_tool.SrtBlock(2, 1100, 2500, "BASH: (panting) Hold still!\nMAGS: I'm coming!"),
+            srt_tool.SrtBlock(3, 2600, 3500, "<i>[on radio]</i>\nDR. BISHOP: Stat!"),
+            srt_tool.SrtBlock(4, 3600, 4500, "♪ Sad song ♪"),
+            srt_tool.SrtBlock(5, 4600, 5500, "- Fine.\n- (sighs)"),
+            srt_tool.SrtBlock(6, 5600, 6500, "Time: 8:30 (really?)"),
+            srt_tool.SrtBlock(7, 6600, 7500, "Captioning sponsored by FOX"),
+            srt_tool.SrtBlock(8, 7600, 8500, "[Amou]: Not a second earlier."),
+            srt_tool.SrtBlock(9, 8600, 9500, "(indistinct speaking\nover PA system)"),
+            srt_tool.SrtBlock(10, 9600, 10500, "<i>(Bashir): Hi, Amira.</i>"),
+            srt_tool.SrtBlock(11, 10600, 11500, "- Two hours to myself,\nthat's all I wanted."),
+        ]
+        cleaned, stats = sdh_to_eng.clean_sdh_blocks(blocks)
+        self.assertEqual([b.text for b in cleaned], [
+            "- Hold still!\n- I'm coming!",
+            "Stat!",
+            "Fine.",
+            "Time: 8:30 (really?)",
+            "Not a second earlier.",
+            "<i>Hi, Amira.</i>",
+            "Two hours to myself,\nthat's all I wanted.",
+        ])
+        self.assertEqual(stats["dropped_empty_or_sdh"], 2)
+        self.assertEqual(stats["dropped_music"], 1)
+        self.assertEqual(stats["dropped_credits"], 1)
+        self.assertGreaterEqual(stats["removed_labels"], 5)
+
+    def test_cleanup_sdh_respects_require_vi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            s1 = d / "ep01.sdh.srt"
+            s2 = d / "ep02.sdh.srt"
+            s1.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\n[hi]\r\n", encoding="utf-8")
+            s2.write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\n[hi]\r\n", encoding="utf-8")
+            (d / "ep01.vi.srt").write_text("1\r\n00:00:01,000 --> 00:00:02,000\r\nChào.\r\n", encoding="utf-8")
+
+            res = run_cli(SDH_TO_ENG_PATH, "--cleanup-sdh", "--require-vi", str(d))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertFalse(s1.exists())
+            self.assertTrue(s2.exists())
+
+    @unittest.skipUnless(HAS_FFMPEG, "Cần ffmpeg để test fallback SDH -> ENG thật")
+    def test_real_mkv_sdh_fallback_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            sdh = d / "src.srt"
+            sdh.write_text(
+                "1\r\n00:00:00,200 --> 00:00:00,800\r\n[ALARM]\r\n\r\n"
+                "2\r\n00:00:01,000 --> 00:00:02,000\r\nBASH: (sighs) We got him.\r\n",
+                encoding="utf-8",
+                newline="",
+            )
+            mkv = d / "ep.mkv"
+            make_synthetic_mkv_with_subs(mkv, [(sdh, "eng", "SDH", 1, 1)])
+            res = run_cli(SDH_TO_ENG_PATH, str(mkv))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            eng_out = d / "ep.eng.srt"
+            sdh_tmp = d / "ep.sdh.srt"
+            self.assertTrue(eng_out.is_file())
+            self.assertTrue(sdh_tmp.is_file())
+            self.assertIn("We got him.", eng_out.read_text(encoding="utf-8"))
+            self.assertNotIn("ALARM", eng_out.read_text(encoding="utf-8"))
+            self.assertNotIn("BASH:", eng_out.read_text(encoding="utf-8"))
+
+            res_del = run_cli(SDH_TO_ENG_PATH, "--cleanup-sdh", str(d))
+            self.assertEqual(res_del.returncode, 0)
+            self.assertFalse(sdh_tmp.exists())
 
 
 if __name__ == "__main__":

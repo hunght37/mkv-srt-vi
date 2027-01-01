@@ -33,6 +33,20 @@ PRONOUN_RISK_TITLE_RE = re.compile(
     r"\b(?:mr|mrs|ms|dr|prof|sir|ma['’]am|boss|dad|mom|mommy|mother|father|son|daughter|honey|babe|partner|chief|captain|detective|judge|your\s+honor|officer|sarge|agent|director|senator|general)\b\.?",
     re.I,
 )
+VOCATIVE_STOPWORDS = frozenset({
+    "well", "yeah", "yes", "no", "nope", "nah", "hey", "hi", "hello", "bye",
+    "oh", "ah", "uh", "um", "wait", "look", "listen", "please", "sorry", "okay",
+    "ok", "sure", "right", "actually", "maybe", "honestly", "seriously", "really",
+    "because", "when", "if", "but", "and", "so", "now", "then", "here", "there",
+    "today", "tonight", "tomorrow", "yesterday", "thanks", "thank", "god", "jesus",
+    "christ", "hell", "damn", "fine", "good", "great", "true", "wrong", "come",
+    "stop", "help", "hold", "stay", "tell", "give", "take", "make", "just",
+    "still", "sir", "boss", "doctor", "agent", "dad", "mom", "honey", "babe",
+    "man", "dude", "guy", "guys", "folks", "people", "everyone", "everybody",
+    "someone", "anybody", "nobody", "what", "who", "where", "why", "how",
+})
+VOCATIVE_LEAD_RE = re.compile(r"(?:^|[.?!]\s+|-\s+)([A-Z][a-z]{2,15}),\s")
+VOCATIVE_TAIL_RE = re.compile(r",\s+([A-Z][a-z]{2,15})[.?!](?:\s|$)")
 
 FONT_CANDIDATES = (
     "C:/Windows/Fonts/consola.ttf",
@@ -198,6 +212,14 @@ def is_multi_speaker_block(text: str) -> bool:
     return bool(re.match(r"^(?:both|all)\s*:", plain, re.I))
 
 
+def has_vocative_cue(plain: str) -> bool:
+    for pat in (VOCATIVE_LEAD_RE, VOCATIVE_TAIL_RE):
+        for m in pat.finditer(plain):
+            if m.group(1).lower() not in VOCATIVE_STOPWORDS:
+                return True
+    return False
+
+
 def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> list[str]:
     risks: list[str] = []
     plain = re.sub(r"</?i>", "", text).strip()
@@ -205,6 +227,8 @@ def detect_block_pronoun_risks(text: str, prev_gap_ms: int | None = None) -> lis
         risks.append("multi_speaker")
     if PRONOUN_RISK_TITLE_RE.search(plain):
         risks.append("title_cue")
+    if has_vocative_cue(plain):
+        risks.append("vocative_cue")
     if "<i>" in text and (prev_gap_ms is None or prev_gap_ms >= 1200):
         risks.append("italic_offscreen")
     return risks
@@ -227,21 +251,30 @@ def select_smart_blocks(
 
     - Luôn chụp block đầu tiên.
     - Bắt buộc chụp ngay khi khoảng nghỉ >= gap_threshold_ms hoặc có cú cắt cảnh thật (--shots).
-    - Khi bật focus_pronouns, bắt buộc chụp thêm các block đa nhân vật / danh xưng / ngoài hình.
+    - Khi bật focus_pronouns, bắt buộc chụp thêm turn thứ 2 của mỗi cảnh mới (shot đối diện
+      người nghe B) và các block đa nhân vật / danh xưng / gọi tên / thoại ngoài hình.
     - Trong cùng cảnh thoại dồn dập, giãn thưa theo dense_step để tránh ô trùng lặp.
     """
     if not blocks:
         return []
     selected = [blocks[0]]
     since_last = 0
+    scene_turn = 1
     for prev, cur in zip(blocks, blocks[1:]):
         gap_ms = cur.start_ms - prev.end_ms
         since_last += 1
-        force = gap_ms >= gap_threshold_ms or since_last >= dense_step
-        if not force and shot_cuts_ms and _has_cut_between(prev.end_ms, cur.start_ms, shot_cuts_ms):
-            force = True
-        if not force and focus_pronouns and detect_block_pronoun_risks(cur.text, gap_ms):
-            force = True
+        new_scene = gap_ms >= gap_threshold_ms or (
+            bool(shot_cuts_ms) and _has_cut_between(prev.end_ms, cur.start_ms, shot_cuts_ms)
+        )
+        if new_scene:
+            scene_turn = 1
+        else:
+            scene_turn += 1
+        force = new_scene or since_last >= dense_step
+        if not force and focus_pronouns:
+            # Turn thứ 2 trong cảnh mới thường là reverse-shot lộ mặt người nghe B
+            if scene_turn == 2 or detect_block_pronoun_risks(cur.text, gap_ms):
+                force = True
         if force:
             selected.append(cur)
             since_last = 0
@@ -688,10 +721,13 @@ def main() -> int:
         for sc in scenes:
             if wanted_ids and sc["id"] not in wanted_ids:
                 continue
+            sc_blocks = [b.index for b in filtered if sc["start_block"] <= b.index <= sc["end_block"]]
             if sc["risk_blocks"]:
                 risk_set.update(sc["risk_blocks"])
+                # Luôn chụp thêm tối đa 2 câu mở cảnh (người nói A + reverse-shot người nghe B)
+                risk_set.update(sc_blocks[:2])
             elif wanted_ids:
-                risk_set.update(b.index for b in filtered if sc["start_block"] <= b.index <= sc["end_block"])
+                risk_set.update(sc_blocks)
         selected = [b for b in filtered if b.index in risk_set]
     elif args.smart:
         selected = select_smart_blocks(
